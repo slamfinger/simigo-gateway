@@ -45,9 +45,9 @@
     }
   },
   "executor": {
-    "kind": "qoder",
-    "binary": "~/.local/bin/qodercli",
-    "config_dir": "~/.config/qoder-local-agent",
+    "kind": "codex",
+    "binary": "~/.local/bin/codex",
+    "config_dir": "~/.config/local-agent-gateway/unused-codex-executor-config",
     "read_allowlist": [
       "/System",
       "/usr",

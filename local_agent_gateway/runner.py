@@ -554,6 +554,32 @@ class Runner:
             raise ExecutorError(f"unsupported executor kind: {config.executor.kind}")
         self.check_runner = check_runner or self._run_check
 
+    def _discard_dead_attempt(self, repository: Path, worktree: Path) -> None:
+        """Remove the worktree a killed attempt of this same ticket left behind.
+
+        An interrupted worker (Ctrl-C, a sleeping host, a killed shell) leaves its
+        worktree in place. An explicit `sgo dispatch` then starts a new attempt for
+        the same ticket and would be refused forever because the directory still
+        exists. Only a clean worktree of this repository is removed; anything
+        holding uncommitted changes is still refused.
+        """
+        if worktree.is_symlink() or not worktree.is_dir():
+            raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")
+        root = self.config.worktree_root.resolve()
+        resolved = worktree.resolve()
+        if not _within(resolved, root) or resolved == root:
+            raise ExecutorError(f"refusing to discard a worktree outside {root}: {worktree}")
+        worktree_common = _git(worktree, "rev-parse", "--git-common-dir").stdout.decode().strip()
+        repository_common = _git(repository, "rev-parse", "--git-common-dir").stdout.decode().strip()
+        if (worktree / worktree_common).resolve() != (repository / repository_common).resolve():
+            raise ExecutorError(f"refusing to discard a worktree of another repository: {worktree}")
+        status = _git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+        if status:
+            raise ExecutorError(
+                f"refusing to discard a worktree that holds uncommitted changes: {worktree}"
+            )
+        _git(repository, "worktree", "remove", "--force", str(worktree))
+
     def _run_check(self, project: ProjectConfig, name: str, argv: tuple[str, ...],
                    worktree: Path, runtime_dir: Path, profile: Path,
                    timeout: int) -> CommandResult:
@@ -744,7 +770,7 @@ class Runner:
                     f"{selected_base_ref}^{{commit}}",
                 ).stdout.decode().strip()
                 if worktree.exists() or worktree.is_symlink():
-                    raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")
+                    self._discard_dead_attempt(repository, worktree)
                 _git(repository, "worktree", "add", "--detach", str(worktree), base)
             result["base_commit"] = base
             profile = evidence_dir / "executor.sb"
@@ -814,7 +840,9 @@ class Runner:
                 result["error"] = "; ".join(result["policy_violations"])
             elif executor_result.exit_code != 0:
                 result["status"] = "failed"
-                result["error"] = f"Qoder exited with code {executor_result.exit_code}"
+                result["error"] = (
+                    f"{self.config.executor.kind} exited with code {executor_result.exit_code}"
+                )
             elif not all_checks_passed:
                 result["status"] = "failed"
                 result["error"] = "one or more checks failed"

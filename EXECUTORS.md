@@ -2,6 +2,8 @@
 
 The gateway owns task authorization, isolated worktrees, outer macOS sandboxing, predefined checks, evidence collection, and GitHub reporting. The selected executor only performs the task inside the gateway-created worktree.
 
+`config.example.json` ships with `executor.kind = "codex"`: it needs no extra credential, because it reuses your personal ChatGPT login. Qoder still works but requires a PAT, described next.
+
 ## Qoder
 
 Keep `executor.kind` set to `qoder` and set `QODER_PERSONAL_ACCESS_TOKEN` in the environment of the gateway service. The gateway creates a private per-run `QODER_CONFIG_DIR`; it does not mount or expose the interactive Qoder user configuration directory to the agent. Generate and rotate the PAT through Qoder's account integrations page.
@@ -83,7 +85,7 @@ Change only `executor.kind` and `executor.binary` in the local gateway config. F
 }
 ```
 
-The `config_dir` field remains accepted for configuration compatibility. Codex uses the permanent `<state_dir>/codex-home`; Qoder uses a private per-run `QODER_CONFIG_DIR`. Do not put credentials in repository config, Issue bodies, task prompts, or logs.
+The `config_dir` field remains accepted for configuration compatibility. Codex uses the permanent `<state_dir>/codex-home`, so with `kind=codex` this value is never read and the example keeps a placeholder path; Qoder uses a private per-run `QODER_CONFIG_DIR`. Do not put credentials in repository config, Issue bodies, task prompts, or logs.
 
 ## Security notes
 
