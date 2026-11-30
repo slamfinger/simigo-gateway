@@ -28,7 +28,7 @@ MANDATORY_FORBIDDEN = (
     "**/*.pem", "**/*.key", "**/.ssh/**",
 )
 TASK_REQUIRED_KEYS = frozenset({"task_id", "project", "mode", "acceptance", "checks", "max_turns"})
-TASK_OPTIONAL_KEYS = frozenset({"is_query"})
+TASK_OPTIONAL_KEYS = frozenset({"is_query", "continue_from"})
 
 
 def expanded_path(value: str) -> Path:
@@ -111,7 +111,10 @@ class Task:
     prompt: str
     body: str
     is_query: str | None = None
+    continue_from: str | None = None
     research_context: str = ""
+    codex_session_id: str | None = None
+    worktree_key: str | None = None
 
     @property
     def payload_sha256_input(self) -> str:
@@ -125,6 +128,7 @@ class Task:
                 "max_turns": self.max_turns,
                 "prompt": self.prompt,
                 "is_query": self.is_query,
+                "continue_from": self.continue_from,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -388,6 +392,11 @@ def _parse_task(body: str, config: GatewayConfig) -> Task:
         is_query = _string(is_query, "is_query")
         if len(is_query) > 4_000:
             raise TaskError("is_query must be at most 4000 characters")
+    continue_from = payload.get("continue_from")
+    if continue_from is not None:
+        continue_from = _string(continue_from, "continue_from")
+        if not TASK_ID.fullmatch(continue_from) or continue_from == task_id:
+            raise TaskError("continue_from must identify a different valid task_id")
     return Task(
         task_id=task_id,
         project=project,
@@ -398,6 +407,7 @@ def _parse_task(body: str, config: GatewayConfig) -> Task:
         prompt=prompt,
         body=body,
         is_query=is_query,
+        continue_from=continue_from,
     )
 
 

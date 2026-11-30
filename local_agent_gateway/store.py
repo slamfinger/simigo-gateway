@@ -10,6 +10,7 @@ TERMINAL_STATUSES = frozenset({"succeeded", "failed", "blocked"})
 UPDATE_FIELDS = frozenset({
     "status", "base_commit", "worktree_path", "evidence_dir", "archive_path",
     "archive_sha256", "error", "comment_count", "started_at", "finished_at", "reported_at",
+    "codex_session_id", "worktree_key", "continued_from",
 })
 
 
@@ -43,6 +44,9 @@ class Store:
                 evidence_dir TEXT,
                 archive_path TEXT,
                 archive_sha256 TEXT,
+                codex_session_id TEXT,
+                worktree_key TEXT,
+                continued_from TEXT,
                 error TEXT,
                 comment_count INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -74,6 +78,12 @@ class Store:
             )
             """
         )
+        existing_columns = {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(runs)")
+        }
+        for name in ("codex_session_id", "worktree_key", "continued_from"):
+            if name not in existing_columns:
+                self.connection.execute(f"ALTER TABLE runs ADD COLUMN {name} TEXT")
         self.connection.commit()
 
     def close(self) -> None:

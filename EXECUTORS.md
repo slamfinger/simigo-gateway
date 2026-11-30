@@ -28,7 +28,7 @@ If the personal Codex login is currently stored only in macOS Keychain (so there
 CODEX_HOME="<state_dir>/codex-home" codex login
 ```
 
-Complete the normal ChatGPT browser sign-in. The gateway then verifies `codex login status` and requires the status to identify ChatGPT login. Codex's file credential store refreshes ChatGPT tokens during use, and the permanent cache survives gateway restarts.
+Complete the normal ChatGPT browser sign-in. The gateway then verifies `codex login status` and requires the status to identify ChatGPT login. Codex's file credential store refreshes ChatGPT tokens during use, and the permanent cache survives gateway restarts. Codex session rollouts are also retained in this permanent home so a later task can resume the same conversation.
 
 ## SimiGo Information Space context
 
@@ -56,12 +56,14 @@ Example:
 
 The task marker may optionally include `"is_query": "short research retrieval query"`. Without it, the gateway derives the query from the task prompt.
 
+A later Codex task may include `"continue_from": "prior-task-id"`. The parent must be a successful or failed task from the same project and mode with a persisted Codex thread and the still-registered Gateway worktree. The follow-up resumes the Codex thread and reuses that worktree; it does not create a new source worktree. Blocked/running tasks, Qoder sessions, cross-project continuations, and arbitrary filesystem paths are rejected. Each continuation task still receives a fresh issue/task identity and its own evidence archive.
+
 ## Isolation and execution
 
 For each task the gateway:
-1. Uses the same permanent `CODEX_HOME` and `auth.json`. The only per-task state is the normal ephemeral Codex conversation and task evidence.
+1. Uses the same permanent `CODEX_HOME` and `auth.json`. Task-specific evidence remains per-task; Codex thread state is persistent under the gateway-owned CODEX_HOME.
 2. Uses Codex's named permission profile API. The profile extends `:workspace` and explicitly denies the absolute path of the persistent gateway Codex home to model-generated tool commands. The trusted Codex parent process can read and refresh its credential file; commands it launches cannot read that directory.
-3. Runs the non-interactive CLI with JSONL output, stdin prompt, `--ephemeral`, and `--strict-config`. The gateway's outer macOS sandbox also limits reads/writes to the task worktree, runtime evidence, system paths, and the persistent Codex home needed by the parent process.
+3. Runs the non-interactive CLI with JSONL output, stdin prompt, and `--strict-config`. New tasks start a persistent Codex thread; follow-up tasks use `codex exec resume <SESSION_ID>` and reuse the original registered Git worktree. The gateway's outer macOS sandbox also limits reads/writes to the task worktree, runtime evidence, system paths, and the persistent Codex home needed by the parent process.
 4. Excludes credential-related environment variables from commands spawned by Codex and disables MCP servers in the executor's private Codex config.
 
 This requires a Codex CLI version that supports named permission profiles and `--strict-config`. The gateway fails closed if the installed CLI cannot load its generated permission profile. Run the real sandbox read-denial smoke test on the target Mac before enabling unattended tasks.

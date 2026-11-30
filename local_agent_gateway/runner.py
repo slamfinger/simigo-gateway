@@ -39,6 +39,7 @@ class ExecutorError(RuntimeError):
 class CommandResult:
     exit_code: int
     timed_out: bool = False
+    session_id: str | None = None
 
 
 def _timestamp() -> str:
@@ -235,6 +236,26 @@ class QoderExecutor:
             detail = status.stderr.strip() or status.stdout.strip() or "Qoder authentication check failed"
             raise ExecutorError(detail)
 
+    @staticmethod
+    def _thread_id(output_path: Path) -> str | None:
+        try:
+            with output_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(event, dict)
+                        and event.get("type") == "thread.started"
+                        and isinstance(event.get("thread_id"), str)
+                        and event["thread_id"].strip()
+                    ):
+                        return event["thread_id"]
+        except OSError:
+            return None
+        return None
+
     def run(self, task: Task, worktree: Path, runtime_dir: Path,
             profile: Path) -> CommandResult:
         output_path = runtime_dir / "executor-output.jsonl"
@@ -275,10 +296,12 @@ class QoderExecutor:
                 )
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
                     error.write(f"Qoder exited with code {completed.returncode} without stderr\n".encode())
-                return CommandResult(completed.returncode)
+                session_id = self._thread_id(output_path) or task.codex_session_id
+                return CommandResult(completed.returncode, session_id=session_id)
             except subprocess.TimeoutExpired:
                 error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
-                return CommandResult(124, timed_out=True)
+                session_id = self._thread_id(output_path) or task.codex_session_id
+                return CommandResult(124, timed_out=True, session_id=session_id)
 
 
 class CodexExecutor:
@@ -436,9 +459,13 @@ class CodexExecutor:
         )
         command = [
             "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
-            "--json", "--cd", str(worktree), "--ephemeral", "--strict-config",
-            "--ask-for-approval", "never", "-",
         ]
+        if task.codex_session_id:
+            command.extend(["resume", task.codex_session_id])
+        command.extend([
+            "--json", "--cd", str(worktree), "--strict-config",
+            "--ask-for-approval", "never", "-",
+        ])
         (profile.parent / "executor-command.json").write_text(
             json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
@@ -601,13 +628,16 @@ class Runner:
         runtime_dir.mkdir(mode=0o700)
         (evidence_dir / "checks").mkdir()
         (runtime_dir / "checks").mkdir()
-        worktree = self.config.worktree_root / task.task_id
+        worktree_key = task.worktree_key or task.task_id
+        worktree = self.config.worktree_root / worktree_key
         result: dict[str, Any] = {
             "task_id": task.task_id,
             "project": task.project,
             "mode": task.mode,
             "status": "failed",
             "worktree_path": str(worktree),
+            "worktree_key": worktree_key,
+            "continued_from": task.continue_from,
             "evidence_dir": str(evidence_dir),
             "runtime_dir": str(runtime_dir),
             "changed_paths": [],
@@ -626,17 +656,56 @@ class Runner:
                         or any(not part.startswith("refs/") or ".." in part for part in ref_parts)):
                     raise ExecutorError("fetch_remote and fetch_ref must name a safe Git refspec")
                 _git(repository, "fetch", "--no-tags", project.fetch_remote, project.fetch_ref)
-            base = _git(
-                repository, "rev-parse", "--verify", "--end-of-options",
-                f"{project.base_ref}^{{commit}}",
-            ).stdout.decode().strip()
+            if task.codex_session_id:
+                if self.config.executor.kind != "codex" or not task.worktree_key:
+                    raise ExecutorError("Codex continuation requires a Codex session and registered worktree")
+                if worktree.is_symlink() or not worktree.is_dir():
+                    raise ExecutorError("continuation worktree is missing or is not a real directory")
+                resolved_worktree = worktree.resolve(strict=True)
+                expected_worktree = (self.config.worktree_root / worktree_key).resolve(strict=False)
+                if resolved_worktree != expected_worktree:
+                    raise ExecutorError("continuation worktree does not match the gateway worktree key")
+                worktree_top = _git(worktree, "rev-parse", "--show-toplevel").stdout.decode().strip()
+                if Path(worktree_top).resolve() != resolved_worktree:
+                    raise ExecutorError("continuation worktree Git root does not match its registered path")
+                common_dir_raw = _git(worktree, "rev-parse", "--git-common-dir").stdout.decode().strip()
+                common_dir = Path(common_dir_raw)
+                if not common_dir.is_absolute():
+                    common_dir = (worktree / common_dir).resolve()
+                else:
+                    common_dir = common_dir.resolve()
+                repository_common_raw = _git(repository, "rev-parse", "--git-common-dir").stdout.decode().strip()
+                repository_common = Path(repository_common_raw)
+                if not repository_common.is_absolute():
+                    repository_common = (repository / repository_common).resolve()
+                else:
+                    repository_common = repository_common.resolve()
+                if common_dir != repository_common:
+                    raise ExecutorError("continuation worktree belongs to a different source repository")
+                listed = _git(repository, "worktree", "list", "--porcelain").stdout.decode()
+                registered_paths = {
+                    str(Path(line[len("worktree "):]).resolve())
+                    for line in listed.splitlines()
+                    if line.startswith("worktree ")
+                }
+                if str(resolved_worktree) not in registered_paths:
+                    raise ExecutorError("continuation path is not a registered Git worktree")
+                base = _git(worktree, "rev-parse", "HEAD").stdout.decode().strip()
+            else:
+                base = _git(
+                    repository, "rev-parse", "--verify", "--end-of-options",
+                    f"{project.base_ref}^{{commit}}",
+                ).stdout.decode().strip()
+                if worktree.exists() or worktree.is_symlink():
+                    raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")
+                _git(repository, "worktree", "add", "--detach", str(worktree), base)
             result["base_commit"] = base
-            if worktree.exists():
-                raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")
-            _git(repository, "worktree", "add", "--detach", str(worktree), base)
             profile = evidence_dir / "executor.sb"
             executor_result = self.executor.run(task, worktree, runtime_dir, profile)
             result["executor_exit_code"] = executor_result.exit_code
+            result["codex_session_id"] = (
+                executor_result.session_id or task.codex_session_id
+            ) if self.config.executor.kind == "codex" else None
             changed, violations, omissions = self._collect(worktree, evidence_dir, project.forbidden_paths)
             result["changed_paths"] = changed
             result["untracked_omissions"] = omissions
@@ -718,6 +787,7 @@ class Runner:
                 "task_id": task.task_id, "project": task.project, "mode": task.mode,
                 "acceptance": task.acceptance, "checks": task.checks, "max_turns": task.max_turns,
                 "prompt": task.prompt, "is_query": task.is_query,
+                "continue_from": task.continue_from,
                 "research_context": task.research_context,
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )

@@ -9,7 +9,7 @@ from typing import Any
 
 from .github import GitHub, Issue, redact, render_comments, split_text
 from .information_space import InformationSpaceClient
-from .model import ConfigError, GatewayConfig, TaskError, parse_task
+from .model import ConfigError, GatewayConfig, TASK_ID, TaskError, parse_task
 from .runner import Runner
 from .store import Store, TaskConflict
 
@@ -87,6 +87,43 @@ class Service:
         )
         self.store.mark_rejection_reported(issue.number)
 
+    def _prepare_continuation(self, task):
+        if self.config.executor.kind != "codex":
+            raise TaskError("continue_from is supported only when executor.kind is codex")
+        if not task.continue_from or not TASK_ID.fullmatch(task.continue_from):
+            raise TaskError("continue_from must identify a valid prior task")
+        parent = self.store.get(task.continue_from)
+        if parent is None:
+            raise TaskError(f"continuation parent task does not exist: {task.continue_from}")
+        if parent["status"] not in {"succeeded", "failed"}:
+            raise TaskError("continuation parent must have succeeded or failed; blocked/running tasks cannot be resumed")
+        if parent["project"] != task.project:
+            raise TaskError("continuation must stay within the original project")
+        if parent["mode"] != task.mode:
+            raise TaskError("continuation must preserve the original task mode")
+        session_id = parent.get("codex_session_id")
+        worktree_key = parent.get("worktree_key")
+        worktree_path = parent.get("worktree_path")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise TaskError("continuation parent has no persisted Codex session ID")
+        if not isinstance(worktree_key, str) or not TASK_ID.fullmatch(worktree_key):
+            raise TaskError("continuation parent has no valid gateway worktree key")
+        expected_path = self.config.worktree_root / worktree_key
+        try:
+            recorded_path = Path(worktree_path).resolve(strict=False) if isinstance(worktree_path, str) else None
+            resolved_expected = expected_path.resolve(strict=False)
+        except OSError as error:
+            raise TaskError("continuation parent worktree path cannot be resolved") from error
+        if recorded_path != resolved_expected:
+            raise TaskError("continuation parent worktree path is outside the gateway worktree registry")
+        if expected_path.is_symlink() or not expected_path.is_dir():
+            raise TaskError("continuation parent worktree is missing or is not a real directory")
+        return replace(
+            task,
+            codex_session_id=session_id,
+            worktree_key=worktree_key,
+        )
+
     def process_issue(self, issue: Issue) -> str:
         if issue.author.lower() not in self.config.trusted_authors:
             print(f"skip issue #{issue.number}: untrusted author {issue.author}", file=sys.stderr)
@@ -104,6 +141,12 @@ class Service:
         except (TaskError, ConfigError) as error:
             self._report_rejection(issue, body_hash, str(error))
             return "blocked"
+        if task.continue_from:
+            try:
+                task = self._prepare_continuation(task)
+            except TaskError as error:
+                self._report_rejection(issue, body_hash, str(error))
+                return "blocked"
         payload_hash = hashlib.sha256(task.payload_sha256_input.encode("utf-8")).hexdigest()
         try:
             claimed = self.store.claim(
@@ -177,6 +220,9 @@ class Service:
             archive_path=result.get("archive_path"),
             archive_sha256=result.get("archive_sha256"),
             error=result.get("error"),
+            codex_session_id=result.get("codex_session_id"),
+            worktree_key=result.get("worktree_key"),
+            continued_from=result.get("continued_from"),
         )
         try:
             self._queue_comments(task.task_id, render_comments(result, self.config, issue.url))
