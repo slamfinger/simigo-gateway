@@ -79,6 +79,13 @@ class Service:
         if issue.author.lower() not in self.config.trusted_authors:
             print(f"skip issue #{issue.number}: untrusted author {issue.author}", file=sys.stderr)
             return "skipped"
+        body_editor = self.github.last_body_editor(issue.number, issue.author)
+        if body_editor.lower() not in self.config.trusted_authors:
+            print(
+                f"skip issue #{issue.number}: latest body editor is not trusted ({body_editor})",
+                file=sys.stderr,
+            )
+            return "skipped"
         body_hash = hashlib.sha256(issue.body.encode("utf-8")).hexdigest()
         try:
             task = parse_task(issue.body, self.config)
