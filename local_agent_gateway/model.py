@@ -220,8 +220,8 @@ def load_config(path: Path) -> GatewayConfig:
             )
         ),
     )
-    if executor.kind != "qoder":
-        raise ConfigError("only the qoder executor is supported")
+    if executor.kind not in {"qoder", "codex"}:
+        raise ConfigError("executor.kind must be qoder or codex")
 
     include_diff = root.get("include_diff", False)
     if not isinstance(include_diff, bool):
