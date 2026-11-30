@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import shutil
+import shlex
 import stat
 import subprocess
 import tarfile
@@ -393,10 +394,11 @@ class CodexExecutor:
             if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
                 raise ExecutorError(
                     "gateway Codex home is not logged in with your personal ChatGPT account. "
-                    f"Sign in once with: CODEX_HOME={codex_home} {executable} login"
+                    f"Sign in once with: CODEX_HOME={shlex.quote(str(codex_home))} {shlex.quote(str(executable))} login"
                 )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+
     def preflight(self) -> None:
         executable = self.config.executor.binary
         if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -432,7 +434,7 @@ class CodexExecutor:
             "--ask-for-approval", "never", "-",
         ]
         (profile.parent / "executor-command.json").write_text(
-            json.dumps(command, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8"
+            json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         environment = _clean_environment(runtime_dir, "codex")
         environment["CODEX_HOME"] = str(codex_home)
@@ -450,10 +452,10 @@ class CodexExecutor:
                     timeout=self.config.task_timeout_seconds, env=environment, cwd=worktree,
                 )
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
-                    error.write(f"Codex exited with code {completed.returncode} without stderr\\n".encode())
+                    error.write(f"Codex exited with code {completed.returncode} without stderr\n".encode())
                 return CommandResult(completed.returncode)
             except subprocess.TimeoutExpired:
-                error.write(f"\\nGateway timeout after {self.config.task_timeout_seconds} seconds.\\n".encode())
+                error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
                 return CommandResult(124, timed_out=True)
 
 CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
