@@ -236,26 +236,6 @@ class QoderExecutor:
             detail = status.stderr.strip() or status.stdout.strip() or "Qoder authentication check failed"
             raise ExecutorError(detail)
 
-    @staticmethod
-    def _thread_id(output_path: Path) -> str | None:
-        try:
-            with output_path.open("r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if (
-                        isinstance(event, dict)
-                        and event.get("type") == "thread.started"
-                        and isinstance(event.get("thread_id"), str)
-                        and event["thread_id"].strip()
-                    ):
-                        return event["thread_id"]
-        except OSError:
-            return None
-        return None
-
     def run(self, task: Task, worktree: Path, runtime_dir: Path,
             profile: Path) -> CommandResult:
         output_path = runtime_dir / "executor-output.jsonl"
@@ -296,12 +276,10 @@ class QoderExecutor:
                 )
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
                     error.write(f"Qoder exited with code {completed.returncode} without stderr\n".encode())
-                session_id = self._thread_id(output_path) or task.codex_session_id
-                return CommandResult(completed.returncode, session_id=session_id)
+                return CommandResult(completed.returncode)
             except subprocess.TimeoutExpired:
                 error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
-                session_id = self._thread_id(output_path) or task.codex_session_id
-                return CommandResult(124, timed_out=True, session_id=session_id)
+                return CommandResult(124, timed_out=True)
 
 
 class CodexExecutor:
@@ -445,6 +423,26 @@ class CodexExecutor:
         self._read_private_file(auth_file)
         self._login_status(executable.resolve(), codex_home)
 
+    @staticmethod
+    def _thread_id(output_path: Path) -> str | None:
+        try:
+            with output_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(event, dict)
+                        and event.get("type") == "thread.started"
+                        and isinstance(event.get("thread_id"), str)
+                        and event["thread_id"].strip()
+                    ):
+                        return event["thread_id"]
+        except OSError:
+            return None
+        return None
+
     def run(self, task: Task, worktree: Path, runtime_dir: Path,
             profile: Path) -> CommandResult:
         output_path = runtime_dir / "executor-output.jsonl"
@@ -486,12 +484,19 @@ class CodexExecutor:
                     command, input=prompt, text=True, stdout=output, stderr=error,
                     timeout=self.config.task_timeout_seconds, env=environment, cwd=worktree,
                 )
+                output.flush()
+                error.flush()
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
                     error.write(f"Codex exited with code {completed.returncode} without stderr\n".encode())
-                return CommandResult(completed.returncode)
+                    error.flush()
+                session_id = self._thread_id(output_path) or task.codex_session_id
+                return CommandResult(completed.returncode, session_id=session_id)
             except subprocess.TimeoutExpired:
+                output.flush()
                 error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
-                return CommandResult(124, timed_out=True)
+                error.flush()
+                session_id = self._thread_id(output_path) or task.codex_session_id
+                return CommandResult(124, timed_out=True, session_id=session_id)
 
 CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
 
