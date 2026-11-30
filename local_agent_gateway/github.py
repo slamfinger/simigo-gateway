@@ -27,7 +27,7 @@ def redact(text: str) -> str:
         r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
         r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
         r"(?i)(\bAuthorization\s*[:=]\s*Bearer\s+)[^\s\"']+",
-        r"(?i)(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key)\b\s*[:=]\s*)[^\s\"']+",
+        r"(?i)(\b(?:password|passwd|token|secret|api[_-]?key|access[_-]?token|secret[_-]?key)\b\s*[:=]\s*)[^\s\"']+",
         r"\bAKIA[0-9A-Z]{16}\b",
         r"\bsk-[A-Za-z0-9_-]{20,}\b",
     )
@@ -35,6 +35,11 @@ def redact(text: str) -> str:
     for pattern in patterns:
         redacted = re.sub(pattern, lambda match: (match.group(1) + "[REDACTED]")
                           if match.lastindex else "[REDACTED]", redacted)
+    redacted = re.sub(
+        r"(?i)(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:/\s]+:)[^@/\s]+(@)",
+        r"\1[REDACTED]\2",
+        redacted,
+    )
     redacted = re.sub(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
         "[REDACTED PRIVATE KEY]",
