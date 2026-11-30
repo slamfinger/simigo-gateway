@@ -356,6 +356,23 @@ class CodexExecutor:
             self._read_private_file(auth_file)
 
         config_file = codex_home / "config.toml"
+        home = Path.home()
+        denied = {
+            str(codex_home): "deny",
+            str(home / ".codex"): "deny",
+            str(home / ".ssh"): "deny",
+            str(home / ".aws"): "deny",
+            str(home / ".gnupg"): "deny",
+            str(home / ".config"): "deny",
+            str(self.config.state_dir): "deny",
+            "/tmp": "deny",
+            "/private/tmp": "deny",
+        }
+        filesystem_rules = "".join(
+            f"{json.dumps(path)} = {json.dumps(kind)}\n"
+            for path, kind in sorted(denied.items())
+            if Path(path).exists()
+        )
         config_text = (
             'cli_auth_credentials_store = "file"\n'
             'approval_policy = "never"\n'
@@ -377,7 +394,7 @@ class CodexExecutor:
             'extends = ":workspace"\n'
             "\n"
             "[permissions.gateway-workspace.filesystem]\n"
-            f"{json.dumps(str(codex_home))} = \"deny\"\n"
+            + filesystem_rules
         )
         if config_file.exists() or config_file.is_symlink():
             metadata = config_file.lstat()
@@ -398,7 +415,9 @@ class CodexExecutor:
                 [str(executable), "login", "status"],
                 capture_output=True, text=True, timeout=30, env=environment,
             )
-            if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
+            # `codex login status` writes its verdict to stderr on current CLIs.
+            combined = (status.stdout + "\n" + status.stderr).lower()
+            if status.returncode != 0 or "chatgpt" not in combined:
                 raise ExecutorError(
                     "gateway Codex home is not logged in with your personal ChatGPT account. "
                     f"Sign in once with: CODEX_HOME={shlex.quote(str(codex_home))} {shlex.quote(str(executable))} login"
@@ -450,15 +469,14 @@ class CodexExecutor:
         binary = self.config.executor.binary.resolve()
         codex_home = self._prepare_codex_home()
         self._login_status(binary, codex_home)
-        read_allowlist = self.config.executor.read_allowlist + (binary.parent, codex_home)
-        write_sandbox_profile(
-            profile, worktree, runtime_dir, read_allowlist, allow_network=True,
-            write_allowlist=(codex_home,),
-        )
+        # Codex builds its own seatbelt for model-generated commands. Nesting it
+        # inside the gateway's outer sandbox is refused by the kernel
+        # ("sandbox_apply: Operation not permitted"), so for this executor the
+        # Codex permission profile is the enforcement layer; the trusted parent
+        # process stays unsandboxed and keeps its own credential cache.
         command = [
-            "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
+            str(binary), "exec",
             "--json", "--cd", str(worktree), "--strict-config",
-            "--ask-for-approval", "never",
         ]
         if task.codex_session_id:
             # --cd is an exec-level option rather than a global flag, so keep it

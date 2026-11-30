@@ -592,7 +592,7 @@ class RunnerTests(GatewayTestCase):
             calls.append((command, kwargs))
             if command[-2:] == ["login", "status"]:
                 return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\n", "")
-            if command[0] == "/usr/bin/sandbox-exec":
+            if "exec" in command:
                 kwargs["stdout"].write(
                     b'{"type":"thread.started","thread_id":"thread-123"}\n'
                 )
@@ -613,7 +613,7 @@ class RunnerTests(GatewayTestCase):
         self.assertEqual(0o700, permanent_home.stat().st_mode & 0o777)
         self.assertEqual(0o600, permanent_auth.stat().st_mode & 0o777)
 
-        exec_call = next((command, kwargs) for command, kwargs in calls if command[0] == "/usr/bin/sandbox-exec")
+        exec_call = next((command, kwargs) for command, kwargs in calls if "exec" in command)
         command, kwargs = exec_call
         # _clean_environment creates an isolated HOME distinct from persistent CODEX_HOME.
         self.assertTrue((runtime / "codex-home").is_dir())
@@ -622,7 +622,8 @@ class RunnerTests(GatewayTestCase):
         self.assertIn("exec", command)
         self.assertIn("--json", command)
         self.assertIn("--strict-config", command)
-        self.assertIn("--ask-for-approval", command)
+        self.assertNotIn("--ask-for-approval", command)
+        self.assertNotEqual("/usr/bin/sandbox-exec", command[0])
         self.assertEqual("-", command[-1])
         self.assertEqual(str(permanent_home), kwargs["env"]["CODEX_HOME"])
         self.assertNotIn("CODEX_API_KEY", kwargs["env"])
@@ -631,13 +632,13 @@ class RunnerTests(GatewayTestCase):
         self.assertIn('cli_auth_credentials_store = "file"', codex_config)
         self.assertIn('default_permissions = "gateway-workspace"', codex_config)
         self.assertIn(f'"{permanent_home}" = "deny"', codex_config)
+        self.assertIn(f'"{Path.home() / ".ssh"}" = "deny"', codex_config)
         self.assertNotIn('":root"', codex_config)
         self.assertIn("Acceptance criteria:", kwargs["input"])
         self.assertIn("Task is complete", kwargs["input"])
         self.assertNotIn("--ephemeral", command)
         self.assertEqual("thread-123", result.session_id)
-        outer_profile = profile.read_text(encoding="utf-8")
-        self.assertIn(str(permanent_home), outer_profile)
+        self.assertFalse(profile.exists(), "the Codex executor must not nest an outer sandbox profile")
 
         # A second task uses the same permanent auth file rather than creating a new one.
         permanent_auth.write_text('{"session":"refreshed-by-codex"}\n', encoding="utf-8")
@@ -657,7 +658,7 @@ class RunnerTests(GatewayTestCase):
                     result2 = executor.run(second_task, worktree, runtime2, profile2)
         second_command = next(
             command for command, _ in reversed(calls)
-            if command[0] == "/usr/bin/sandbox-exec"
+            if "exec" in command
         )
         resume_index = second_command.index("resume")
         self.assertEqual(str(worktree), second_command[second_command.index("--cd") + 1])
