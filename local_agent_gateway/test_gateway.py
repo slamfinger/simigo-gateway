@@ -1224,7 +1224,7 @@ class TaskSlotClientTests(GatewayTestCase):
         self.assertEqual("test-task", captured["command"][2])
         self.assertIn("worktree:/tmp/one,:8000", captured["command"])
         self.assertIn(TASK_BODY, captured["command"])
-        self.assertEqual(str(database.parent), captured["env"]["SIMIGO_HOME"])
+        self.assertEqual(str(database.resolve().parent), captured["env"]["SIMIGO_HOME"])
 
     def test_sgo_exclusive_conflict_is_returned_as_blocked_error(self) -> None:
         database = self.root / "simigo.sqlite3"

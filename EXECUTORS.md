@@ -158,6 +158,10 @@ local-agent-gateway slot-publish \
 
 Use `slot-list` to inspect active slots assigned to the configured worker session. Use `slot-dispatch --ticket TICKET` only for an explicit human-authorized re-dispatch; it is not an automatic lease-recovery mechanism.
 
+### Cross-slot task continuity
+
+For Codex workers, the next slot may set `"continue_from": "prior-ticket"` in its task block. The referenced prior slot must already be closed locally as `succeeded` or `failed`, and must have a saved Codex thread plus a still-existing registered Gateway worktree. The continuation must keep the same configured project and mode. The Gateway resumes that Codex thread and worktree; it does not copy the old prompt or replay the parent task. Qoder cannot continue across slots. Each new slot still receives its own task ID and evidence archive.
+
 ### Continuous execution and closure
 
 `local-agent-gateway once` processes up to `max_tasks_per_poll` eligible slots. `local-agent-gateway serve` repeats that poll at `poll_seconds`.
