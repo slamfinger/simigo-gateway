@@ -10,7 +10,7 @@ TERMINAL_STATUSES = frozenset({"succeeded", "failed", "blocked"})
 UPDATE_FIELDS = frozenset({
     "status", "base_commit", "worktree_path", "evidence_dir", "archive_path",
     "archive_sha256", "error", "comment_count", "started_at", "finished_at", "reported_at",
-    "codex_session_id", "worktree_key", "continued_from",
+    "codex_session_id", "worktree_key", "continued_from", "issue_author",
 })
 
 
@@ -35,6 +35,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS runs (
                 task_id TEXT PRIMARY KEY,
                 issue_number INTEGER NOT NULL UNIQUE,
+                issue_author TEXT NOT NULL DEFAULT '',
                 payload_sha256 TEXT NOT NULL,
                 project TEXT NOT NULL,
                 mode TEXT NOT NULL,
@@ -81,16 +82,23 @@ class Store:
         existing_columns = {
             row["name"] for row in self.connection.execute("PRAGMA table_info(runs)")
         }
-        for name in ("codex_session_id", "worktree_key", "continued_from"):
+        migrations = {
+            "codex_session_id": "TEXT",
+            "worktree_key": "TEXT",
+            "continued_from": "TEXT",
+            "issue_author": "TEXT NOT NULL DEFAULT ''",
+        }
+        for name, definition in migrations.items():
             if name not in existing_columns:
-                self.connection.execute(f"ALTER TABLE runs ADD COLUMN {name} TEXT")
+                self.connection.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
         self.connection.commit()
 
     def close(self) -> None:
         self.connection.close()
 
     def claim(self, issue_number: int, task_id: str, payload_sha256: str,
-              project: str, mode: str) -> bool:
+              project: str, mode: str, issue_author: str = "") -> bool:
+        issue_author = issue_author.strip().lower()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             existing = self.connection.execute(
@@ -102,6 +110,10 @@ class Store:
                     raise TaskConflict(
                         f"issue {issue_number} and task {task_id} do not identify the same existing claim"
                     )
+                if (existing["issue_author"] or "").lower() != issue_author:
+                    raise TaskConflict(
+                        f"issue {issue_number} and task {task_id} are already owned by another author"
+                    )
                 if existing["payload_sha256"] != payload_sha256:
                     raise TaskConflict(
                         f"issue {issue_number} or task {task_id} was already claimed with different content"
@@ -110,10 +122,10 @@ class Store:
             self.connection.execute(
                 """
                 INSERT INTO runs (
-                    task_id, issue_number, payload_sha256, project, mode, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'queued', ?)
+                    task_id, issue_number, issue_author, payload_sha256, project, mode, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
                 """,
-                (task_id, issue_number, payload_sha256, project, mode, utc_now()),
+                (task_id, issue_number, issue_author, payload_sha256, project, mode, utc_now()),
             )
             return True
 

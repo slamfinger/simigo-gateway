@@ -87,7 +87,7 @@ class Service:
         )
         self.store.mark_rejection_reported(issue.number)
 
-    def _prepare_continuation(self, task):
+    def _prepare_continuation(self, task, issue_author: str):
         if self.config.executor.kind != "codex":
             raise TaskError("continue_from is supported only when executor.kind is codex")
         if not task.continue_from or not TASK_ID.fullmatch(task.continue_from):
@@ -97,6 +97,8 @@ class Service:
             raise TaskError(f"continuation parent task does not exist: {task.continue_from}")
         if parent["status"] not in {"succeeded", "failed"}:
             raise TaskError("continuation parent must have succeeded or failed; blocked/running tasks cannot be resumed")
+        if (parent.get("issue_author") or "").lower() != issue_author.lower():
+            raise TaskError("continuation must be requested by the original GitHub Issue author")
         if parent["project"] != task.project:
             raise TaskError("continuation must stay within the original project")
         if parent["mode"] != task.mode:
@@ -143,14 +145,15 @@ class Service:
             return "blocked"
         if task.continue_from:
             try:
-                task = self._prepare_continuation(task)
+                task = self._prepare_continuation(task, issue.author)
             except TaskError as error:
                 self._report_rejection(issue, body_hash, str(error))
                 return "blocked"
         payload_hash = hashlib.sha256(task.payload_sha256_input.encode("utf-8")).hexdigest()
         try:
             claimed = self.store.claim(
-                issue.number, task.task_id, payload_hash, task.project, task.mode
+                issue.number, task.task_id, payload_hash, task.project, task.mode,
+                issue_author=issue.author,
             )
         except TaskConflict as error:
             self._report_rejection(issue, body_hash, str(error))

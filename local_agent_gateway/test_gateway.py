@@ -355,7 +355,7 @@ class StoreTests(GatewayTestCase):
         columns = {
             row["name"] for row in store.connection.execute("PRAGMA table_info(runs)")
         }
-        self.assertTrue({"codex_session_id", "worktree_key", "continued_from"} <= columns)
+        self.assertTrue({"codex_session_id", "worktree_key", "continued_from", "issue_author"} <= columns)
 
 
 class RunnerTests(GatewayTestCase):
@@ -845,7 +845,7 @@ class ServiceTests(GatewayTestCase):
         worktree.mkdir(parents=True)
         store = Store(self.root / "service-state")
         self.addCleanup(store.close)
-        store.claim(20, "parent-task", "parent-payload", "simigo", "implement")
+        store.claim(20, "parent-task", "parent-payload", "simigo", "implement", issue_author="trusted-user")
         store.set_running("parent-task")
         store.finish(
             "parent-task", "succeeded",
@@ -905,7 +905,7 @@ class ServiceTests(GatewayTestCase):
         worktree.mkdir(parents=True)
         store = Store(self.root / "service-state")
         self.addCleanup(store.close)
-        store.claim(20, "parent-task", "parent-payload", "simigo", "implement")
+        store.claim(20, "parent-task", "parent-payload", "simigo", "implement", issue_author="trusted-user")
         store.set_running("parent-task")
         store.finish(
             "parent-task", "succeeded", worktree_path=str(worktree),
@@ -932,6 +932,51 @@ class ServiceTests(GatewayTestCase):
         self.assertEqual(0, runner.calls)
         report = "\\n".join(body for _, body in github.comments)
         self.assertIn("continuation must preserve the original task mode", report)
+
+
+    def test_continue_from_rejects_different_trusted_issue_author(self) -> None:
+        self.write_config(executor_kind="codex")
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["trusted_authors"].append("trusted-user-2")
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.config = load_config(self.config_path)
+        worktree = self.config.worktree_root / "parent-task"
+        worktree.mkdir(parents=True)
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        store.claim(
+            20, "parent-task", "parent-payload", "simigo", "implement",
+            issue_author="trusted-user",
+        )
+        store.set_running("parent-task")
+        store.finish(
+            "parent-task", "succeeded", worktree_path=str(worktree),
+            worktree_key="parent-task", codex_session_id="thread-parent-123",
+        )
+        task = self.task(
+            task_id="other-author-followup", mode="implement", checks=[],
+            continue_from="parent-task",
+        )
+        issue = Issue(
+            25, "attempt cross-owner resume", task.body, "trusted-user-2",
+            frozenset({"agent-task"}), "https://example.invalid/25",
+        )
+        github = FakeGitHub([issue])
+
+        class NeverRun:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, task):
+                self.calls += 1
+                raise AssertionError("another trusted author must not take over the Codex session")
+
+        runner = NeverRun()
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("blocked", service.process_issue(issue))
+        self.assertEqual(0, runner.calls)
+        report = "\\n".join(body for _, body in github.comments)
+        self.assertIn("original GitHub Issue author", report)
 
     def test_invalid_issue_is_blocked_and_reported_once(self) -> None:
         issue = Issue(3, "bad", "not a task", "trusted-user", frozenset({"agent-task"}), "url")
