@@ -429,7 +429,10 @@ class RunnerTests(GatewayTestCase):
         permanent_auth = permanent_home / "auth.json"
         self.assertTrue(permanent_auth.is_file())
         self.assertEqual('{"session":"personal-chatgpt-login"}\n', permanent_auth.read_text(encoding="utf-8"))
-        self.assertFalse((runtime / "codex-home").exists())
+        # _clean_environment creates an isolated HOME distinct from persistent CODEX_HOME.
+        self.assertTrue((runtime / "codex-home").is_dir())
+        self.assertEqual(str(runtime / "codex-home"), kwargs["env"]["HOME"])
+        self.assertNotEqual(kwargs["env"]["HOME"], kwargs["env"]["CODEX_HOME"])
         self.assertEqual(0o700, permanent_home.stat().st_mode & 0o777)
         self.assertEqual(0o600, permanent_auth.stat().st_mode & 0o777)
 
@@ -648,25 +651,14 @@ class ServiceTests(GatewayTestCase):
         )
         github = FakeGitHub([issue])
 
-        class CapturingRunner:
-            def __init__(self, evidence_dir):
-                self.calls = 0
-                self.task = None
-                self.evidence_dir = evidence_dir
+        class CapturingExecutor(FakeExecutor):
+            def __init__(self):
+                super().__init__()
+                self.captured_task = None
 
-            def run(self, task):
-                self.calls += 1
-                self.task = task
-                self.evidence_dir.mkdir(parents=True, exist_ok=True)
-                return {
-                    "task_id": task.task_id,
-                    "project": task.project,
-                    "mode": task.mode,
-                    "status": "succeeded",
-                    "evidence_dir": str(self.evidence_dir),
-                    "changed_paths": [],
-                    "checks": [],
-                }
+            def run(self, task, worktree, evidence_dir, profile):
+                self.captured_task = task
+                return super().run(task, worktree, evidence_dir, profile)
 
         class FakeIS:
             def search(self, task):
@@ -680,7 +672,12 @@ class ServiceTests(GatewayTestCase):
                     prompt_context="Historical SimiGo result: verified branch evidence.",
                 )
 
-        runner = CapturingRunner(self.root / "evidence" / "is-success")
+        executor = CapturingExecutor()
+        runner = Runner(
+            self.config,
+            executor=executor,
+            check_runner=lambda *args: CommandResult(0),
+        )
         store = Store(self.root / "service-state")
         self.addCleanup(store.close)
         service = Service(
@@ -689,8 +686,8 @@ class ServiceTests(GatewayTestCase):
         )
 
         self.assertEqual("succeeded", service.process_issue(issue))
-        self.assertEqual("prior SimiGo digest experiment", runner.task.is_query)
-        self.assertIn("verified branch evidence", runner.task.research_context)
+        self.assertEqual("prior SimiGo digest experiment", executor.captured_task.is_query)
+        self.assertIn("verified branch evidence", executor.captured_task.research_context)
         report = "\\n".join(body for _, body in github.comments)
         self.assertIn("demand-21", report)
         self.assertIn("retrieval-21", report)
@@ -731,7 +728,8 @@ class ServiceTests(GatewayTestCase):
         self.assertEqual("blocked", service.process_issue(issue))
         self.assertEqual(0, runner.calls)
         self.assertEqual("blocked", store.get("test-task")["status"])
-        self.assertIn("Required SimiGo IS retrieval failed", github.comments[0][1])
+        report = "\\n".join(body for _, body in github.comments)
+        self.assertIn("Required SimiGo IS retrieval failed", report)
 
     def test_invalid_issue_is_blocked_and_reported_once(self) -> None:
         issue = Issue(3, "bad", "not a task", "trusted-user", frozenset({"agent-task"}), "url")

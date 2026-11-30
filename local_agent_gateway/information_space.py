@@ -166,11 +166,11 @@ class InformationSpaceClient:
             if isinstance(claim, str) and claim.strip():
                 label = f"Current project brief (note_id={note_id or 'unknown'}):"
                 excerpt = redact(claim.strip())
-                remaining = budget - used - len(label) - 2
+                remaining = budget - used - len(label) - 4
                 if remaining > 0:
                     excerpt = excerpt[:remaining]
                     parts.extend([label, excerpt])
-                    used += len(label) + len(excerpt) + 2
+                    used += len(label) + len(excerpt) + 4
 
         included = 0
         for item in items[: self.config.max_items]:
@@ -188,12 +188,12 @@ class InformationSpaceClient:
                 f"line={line}; source_sha256={digest}"
             )
             excerpt = redact(text.strip())
-            remaining = budget - used - len(header) - 2
+            remaining = budget - used - len(header) - 4
             if remaining <= 0:
                 break
             excerpt = excerpt[:remaining]
             parts.extend([header, excerpt])
-            used += len(header) + len(excerpt) + 2
+            used += len(header) + len(excerpt) + 4
             included += 1
 
         has_brief = isinstance(brief, dict) and isinstance(brief.get("claim"), str) and bool(brief["claim"].strip())
