@@ -19,6 +19,7 @@ from local_agent_gateway.information_space import (
     InformationSpaceError,
     InformationSpaceResult,
 )
+from local_agent_gateway.is_schema import inspect_task_slot_schema
 from local_agent_gateway.model import (
     ConfigError,
     InformationSpaceConfig,
@@ -252,6 +253,115 @@ class InformationSpaceClientTests(GatewayTestCase):
         with patch.object(client, "_request", return_value=response):
             result = client.search(self.task())
         self.assertLessEqual(len(result.prompt_context), 1200)
+
+
+
+
+
+class InformationSpaceSchemaProbeTests(GatewayTestCase):
+    def _make_slot_database(self, path: Path) -> None:
+        connection = sqlite3.connect(path)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE slot_board (
+                    slot_id TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    verdict TEXT,
+                    note TEXT
+                );
+                CREATE TABLE slot_exclusive (
+                    exclusive_key TEXT NOT NULL,
+                    slot_id TEXT NOT NULL,
+                    UNIQUE(exclusive_key)
+                );
+                CREATE TABLE rulings (
+                    ruling_id TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    supersedes TEXT,
+                    surface TEXT,
+                    body TEXT NOT NULL
+                );
+                CREATE TABLE brief_drafts (
+                    draft_id TEXT PRIMARY KEY,
+                    tier TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TRIGGER slot_board_no_delete
+                BEFORE DELETE ON slot_board
+                BEGIN
+                    SELECT RAISE(ABORT, 'append only');
+                END;
+                """
+            )
+            connection.execute(
+                "INSERT INTO slot_board(slot_id, topic, verdict, note) VALUES(?,?,?,?)",
+                ("secret-task-id", "private-topic", "OPEN", "do not return row data"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_probe_returns_only_schema_metadata_for_the_four_surfaces(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self._make_slot_database(database)
+        before = database.stat()
+
+        result = inspect_task_slot_schema(database)
+
+        self.assertTrue(result["complete"])
+        self.assertTrue(result["read_only"])
+        self.assertEqual(0, result["rows_read"])
+        self.assertEqual(
+            {"slot_board", "slot_exclusive", "rulings", "brief_drafts"},
+            set(result["tables"]),
+        )
+        self.assertIn(
+            ["exclusive_key"],
+            [
+                index["columns"]
+                for index in result["tables"]["slot_exclusive"]["indexes"]
+                if index["unique"]
+            ],
+        )
+        self.assertTrue(result["tables"]["slot_board"]["triggers"])
+        self.assertNotIn("secret-task-id", json.dumps(result))
+        self.assertNotIn("private-topic", json.dumps(result))
+        after = database.stat()
+        self.assertEqual(before.st_size, after.st_size)
+        self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
+
+    def test_probe_reports_missing_tables_without_creating_them(self) -> None:
+        database = self.root / "partial.sqlite3"
+        connection = sqlite3.connect(database)
+        connection.execute("CREATE TABLE slot_board (slot_id TEXT PRIMARY KEY)")
+        connection.commit()
+        connection.close()
+
+        result = inspect_task_slot_schema(database)
+
+        self.assertFalse(result["complete"])
+        self.assertEqual(
+            ["slot_exclusive", "rulings", "brief_drafts"],
+            result["missing_tables"],
+        )
+        self.assertEqual(
+            ["slot_board"],
+            [name for name in result["tables"]],
+        )
+
+    def test_probe_refuses_symlinked_database(self) -> None:
+        database = self.root / "real.sqlite3"
+        self._make_slot_database(database)
+        link = self.root / "simigo.sqlite3"
+        link.symlink_to(database)
+        with self.assertRaisesRegex(ValueError, "symlinked"):
+            inspect_task_slot_schema(link)
+
+    def test_probe_refuses_missing_database(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            inspect_task_slot_schema(self.root / "missing.sqlite3")
 
 
 

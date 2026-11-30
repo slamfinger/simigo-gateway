@@ -93,3 +93,18 @@ The `config_dir` field remains accepted for configuration compatibility. Codex u
 - The gateway never puts the personal Codex refresh/access token in the task prompt or shell environment. Codex manages the persistent ChatGPT session.
 - Do not put `QODER_PERSONAL_ACCESS_TOKEN` in repository config, Issue bodies, task prompts, or logs.
 - Predefined checks run with a separate clean environment and no network access.
+
+
+## Inspect the SimiGo task-slot schema
+
+Before enabling task-slot dispatch, inspect the four existing Information Space surfaces using the read-only probe:
+
+```sh
+local-agent-gateway is-slot-schema
+# or, for a non-default SIMIGO_HOME:
+local-agent-gateway is-slot-schema --database /path/to/simigo.sqlite3
+```
+
+The probe opens `simigo.sqlite3` with SQLite `mode=ro` and `query_only`, reads only `sqlite_master` and table/index/foreign-key/trigger metadata for `slot_board`, `slot_exclusive`, `rulings`, and `brief_drafts`, and returns no task rows. It does not publish, claim, reopen, or update anything. Exit code 0 means all four surfaces exist; exit code 3 means one or more are absent; inspection errors exit 2.
+
+This probe is intentionally separate from the current GitHub Issue task source. The Gateway must not invent slot column names, verdict values, reopen semantics, or exclusive-key behavior from table names alone. The actual DDL and unique indexes are the contract for the next slot adapter. In particular, a claim must use the authoritative unique-key transaction in `slot_exclusive`; it must not emulate exclusivity with a read-then-write check in the Gateway.

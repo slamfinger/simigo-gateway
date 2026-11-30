@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from .is_schema import default_simigo_database_path, inspect_task_slot_schema
 from .model import load_config
 from .service import Service
 
@@ -24,8 +25,24 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("once", help="poll the queue once and run eligible tasks")
     commands.add_parser("serve", help="poll continuously")
     commands.add_parser("status", help="show local run state as JSON")
+    schema_command = commands.add_parser(
+        "is-slot-schema",
+        help="inspect SimiGo task-slot schema without reading or modifying table rows",
+    )
+    schema_command.add_argument(
+        "--database", type=Path, default=default_simigo_database_path(),
+        help="SimiGo simigo.sqlite3 path (default: SIMIGO_HOME or ~/.simigo)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.command == "is-slot-schema":
+        try:
+            result = inspect_task_slot_schema(args.database)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["complete"] else 3
+        except Exception as error:
+            print(f"IS schema inspection failed: {type(error).__name__}: {error}", file=sys.stderr)
+            return 2
     try:
         config = load_config(args.config)
         service = Service(config)
