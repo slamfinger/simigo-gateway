@@ -411,7 +411,7 @@ class CodexExecutor:
         if not auth_file.exists():
             raise ExecutorError(
                 "persistent gateway auth.json has not been created. "
-                f"Sign in once with: CODEX_HOME={codex_home} {executable} login"
+                f"Sign in once with: CODEX_HOME={shlex.quote(str(codex_home))} {shlex.quote(str(executable))} login"
             )
         self._read_private_file(auth_file)
         self._login_status(executable.resolve(), codex_home)
