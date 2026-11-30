@@ -56,7 +56,7 @@ Example:
 
 The task marker may optionally include `"is_query": "short research retrieval query"`. Without it, the gateway derives the query from the task prompt.
 
-A later Codex task may include `"continue_from": "prior-task-id"`. The parent must be a successful or failed task from the same project and mode with a persisted Codex thread and the still-registered Gateway worktree. The follow-up resumes the Codex thread and reuses that worktree; it does not create a new source worktree. Blocked/running tasks, Qoder sessions, cross-project continuations, and arbitrary filesystem paths are rejected. Each continuation task still receives a fresh issue/task identity and its own evidence archive.
+A later Codex task may include `"continue_from": "prior-task-id"`. The parent must be a successful or failed task from the same project and mode, created by the same GitHub Issue author, with a persisted Codex thread and the still-registered Gateway worktree. The current Issue creator and latest body editor must also pass the configured trusted-author check. The follow-up resumes the Codex thread and reuses that worktree; it does not create a new source worktree. Blocked/running tasks, Qoder sessions, cross-project or cross-author continuations, and arbitrary filesystem paths are rejected. Each continuation task still receives a fresh issue/task identity and its own evidence archive.
 
 ## Isolation and execution
 
