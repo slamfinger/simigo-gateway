@@ -95,6 +95,91 @@ The `config_dir` field remains accepted for configuration compatibility. Codex u
 - Predefined checks run with a separate clean environment and no network access.
 
 
+
+## Cloud Commander Web API (HTTP/JSON)
+
+The Gateway exposes a narrow REST API for an external cloud Commander. It is **not MCP** and it does not expose a generic shell, SQL endpoint, file browser, or arbitrary sgo command.
+
+### Enable the API
+
+Set the following configuration:
+
+```json
+"control_api": {
+  "enabled": true,
+  "port": 8765,
+  "max_request_bytes": 1000000
+}
+```
+
+`control_api.enabled` requires `task_slots.enabled=true`. The HTTP listener is hard-coded to `127.0.0.1`; the bind address is not configurable and cannot be changed to `0.0.0.0`.
+
+Generate a strong application token and start the API in a dedicated terminal:
+
+```sh
+export LOCAL_AGENT_GATEWAY_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+printf '%s\\n' "$LOCAL_AGENT_GATEWAY_API_KEY"
+local-agent-gateway api-serve
+```
+
+Copy the token to the cloud Commander's secret store. The Gateway requires at least 43 characters. It reads the token from the environment once and removes it from its own process environment; the token is not stored in the JSON config, database, task note, or logs.
+
+Run the local worker in a separate terminal:
+
+```sh
+local-agent-gateway serve
+```
+
+The API server and worker can run independently. Both observe the same authoritative SimiGo task-slot board. The API process does not start Agent executions itself.
+
+### Publish an HTTPS route to the loopback API
+
+For a temporary connectivity test, install `cloudflared` and run a Quick Tunnel in a third terminal:
+
+```sh
+brew install cloudflared
+cloudflared tunnel --url http://127.0.0.1:8765
+```
+
+Cloudflare prints a temporary `https://....trycloudflare.com` URL. Use that URL as the REST API base URL. Quick Tunnels are for testing: the hostname is temporary, the URL is public while the process runs, and anyone who learns it can reach the API gateway edge; every route still requires the application Bearer token.
+
+For a persistent installation, create a named Cloudflare Tunnel with a stable hostname, and apply a Cloudflare Access policy/service-auth rule in addition to the Gateway Bearer token. Do not expose the Mac's router port or bind the Gateway to a LAN/public interface.
+
+### REST endpoints
+
+All routes require:
+
+```http
+Authorization: Bearer YOUR_LOCAL_AGENT_GATEWAY_API_KEY
+
+For POST requests, also send `Content-Type: application/json`. The dispatch endpoint additionally requires a unique `Idempotency-Key: dispatch-<unique-request-id>` header.
+```
+
+- `GET /healthz` — checks the local SimiGo task-slot schema and sgo executable.
+- `GET /v1/tasks?limit=50` — lists active tasks for the configured worker session. Notes are shown only as short previews.
+- `GET /v1/tasks/{slot_id}` — reads one task and its note.
+- `GET /v1/tasks/{slot_id}/execution` — reads the local execution receipt. It omits Codex session IDs and absolute local filesystem paths.
+- `POST /v1/tasks` — publishes a new task via `sgo claim`. Body fields: `ticket`, `base`, `note`, optional `exclusive_keys`, optional `lease_minutes`. The ticket must equal the `task_id` in the validated `local-agent-task:v1` block. A matching retry returns the existing slot; a content/ownership conflict returns HTTP 409. Exclusive-key conflicts are passed through as HTTP 409 / BLOCKED.
+- `POST /v1/tasks/{ticket}/dispatch` — explicit human-authorized re-dispatch via `sgo dispatch`. It requires an `Idempotency-Key` header; a repeated request replays its saved response and never refreshes the lease twice. An uncertain in-progress request fails closed. It is never called automatically for an expired lease.
+
+The API does not permit remote callers to set arbitrary slot states or release verdicts. The local worker owns those transitions and evidence-backed closure. `slot_exclusive` remains protected by the original `sgo claim` transaction and unique index.
+
+The OpenAPI 3.1 contract is in `openapi.yaml`. The cloud Commander can import it as a Web API/action contract and use the HTTPS tunnel URL as its server address. Keep the Bearer token in the cloud platform's secret/credential configuration, not in prompts or task notes.
+
+### Connectivity smoke test
+
+```sh
+curl --fail-with-body \\\
+  -H "Authorization: Bearer $LOCAL_AGENT_GATEWAY_API_KEY" \\\
+  https://YOUR-TUNNEL-HOST/healthz
+
+curl --fail-with-body \\\
+  -H "Authorization: Bearer $LOCAL_AGENT_GATEWAY_API_KEY" \\\
+  https://YOUR-TUNNEL-HOST/v1/tasks
+```
+
+The local API deliberately has no CORS allowlist, because it is a server-to-server JSON API rather than browser JavaScript. It accepts only bounded JSON request bodies, rejects duplicate Authorization headers, performs constant-time Bearer-token comparison, and sends `Cache-Control: no-store`. Do not put the API token in a URL/query parameter.
+
 ## SimiGo IS task-slot worker
 
 When `task_slots.enabled=true`, the Gateway uses the SimiGo task-slot board as its only task source. GitHub Issue polling is not run in this mode.

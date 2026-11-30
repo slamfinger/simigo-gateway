@@ -1,0 +1,226 @@
+openapi: 3.1.0
+info:
+  title: SimiGo Gateway REST API
+  version: 0.2.0
+  description: >
+    Authenticated web API for reading and publishing SimiGo Information Space task slots.
+    The IS slot board remains authoritative; all writes are delegated to the existing sgo CLI.
+servers:
+  - url: https://YOUR-TUNNEL-HOST
+    description: HTTPS tunnel to the local Gateway loopback API
+security:
+  - BearerAuth: []
+paths:
+  /healthz:
+    get:
+      operationId: getGatewayHealth
+      summary: Check local Gateway and task-slot readiness
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ready }
+                  service: { type: string }
+                  session: { type: string }
+                  schema_version: { type: integer }
+                  exclusive_key_unique: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { description: SimiGo task-slot backend is not ready }
+  /v1/tasks:
+    get:
+      operationId: listSimiGoTasks
+      summary: List active task slots assigned to the local worker session
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: Active task slots
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session: { type: string }
+                  count: { type: integer }
+                  returned: { type: integer }
+                  truncated: { type: boolean }
+                  tasks:
+                    type: array
+                    items: { $ref: "#/components/schemas/TaskSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: publishSimiGoTask
+      summary: Publish a task through sgo claim
+      description: >
+        Requires an explicit user request. ticket must equal task_id in the note's
+        local-agent-task:v1 block. Exclusive-key conflict returns HTTP 409 BLOCKED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket, base, note]
+              additionalProperties: false
+              properties:
+                ticket: { type: string, minLength: 1, maxLength: 80 }
+                base: { type: string, minLength: 1, maxLength: 200 }
+                note: { type: string, minLength: 1, maxLength: 50000 }
+                exclusive_keys:
+                  type: array
+                  uniqueItems: true
+                  items: { type: string, minLength: 1, maxLength: 200 }
+                lease_minutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        "201":
+          description: Task published
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  created: { type: boolean }
+                  idempotent_replay: { type: boolean }
+                  task: { $ref: "#/components/schemas/TaskSummary" }
+        "200": { description: Idempotent replay of an existing matching task }
+        "400": { description: Invalid request }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: Ticket conflict or exclusive key BLOCKED }
+        "422": { description: Task envelope rejected }
+        "502": { description: sgo command or postcondition verification failed }
+  /v1/tasks/{slot_id}:
+    get:
+      operationId: getSimiGoTask
+      summary: Read one task slot including its note
+      parameters:
+        - in: path
+          name: slot_id
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        "200":
+          description: Task slot
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/TaskSummary"
+                  - type: object
+                    properties:
+                      note: { type: string }
+                      execution:
+                        anyOf:
+                          - $ref: "#/components/schemas/ExecutionReceipt"
+                          - type: "null"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Task not found in this worker session }
+  /v1/tasks/{slot_id}/execution:
+    get:
+      operationId: getSimiGoTaskExecution
+      summary: Read task execution and feedback receipt
+      parameters:
+        - in: path
+          name: slot_id
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        "200":
+          description: Local execution receipt
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutionReceipt" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Task not found in this worker session }
+  /v1/tasks/{ticket}/dispatch:
+    post:
+      operationId: dispatchSimiGoTask
+      summary: Explicitly re-dispatch an existing task
+      description: >
+        Requires explicit user authorization. This invokes sgo dispatch and creates
+        a new claim/lease generation. It never auto-recovers expired leases.
+        Idempotency-Key is persisted before sgo runs; reusing the same key and body
+        replays the prior response, while an uncertain in-progress operation fails closed.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+        - in: path
+          name: ticket
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 80 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                note: { type: string, minLength: 1, maxLength: 50000 }
+                lease_minutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        "200":
+          description: Task redispatched
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dispatched: { type: boolean, const: true }
+                  task: { $ref: "#/components/schemas/TaskSummary" }
+        "400": { description: Invalid request }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Ticket must identify exactly one active slot }
+        "409": { description: sgo rejected dispatch }
+        "422": { description: Task envelope rejected }
+        "502": { description: sgo postcondition verification failed }
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: random API token
+  responses:
+    Unauthorized:
+      description: Missing or invalid Bearer token
+  schemas:
+    TaskSummary:
+      type: object
+      properties:
+        slot_id: { type: string }
+        ticket: { type: string }
+        session: { type: string }
+        state: { type: string, enum: [queued, claimed, running, blocked, delivered, released] }
+        base: { type: string }
+        branch: { type: string }
+        commit_sha: { type: string }
+        claimed_at: { type: string }
+        lease_until: { type: string }
+        released_at: { type: string }
+        verdict: { type: string }
+        note_preview: { type: string }
+    ExecutionReceipt:
+      type: object
+      properties:
+        found: { type: boolean }
+        slot_id: { type: string }
+        ticket: { type: string }
+        session: { type: string }
+        status: { type: string }
+        attempts: { type: integer }
+        started_at: { type: string }
+        finished_at: { type: string }
+        archive_sha256: { type: string }
+        verdict: { type: string }
+        target_state: { type: string }
+        error: { type: string }
+        result:
+          type: object
+          additionalProperties: true

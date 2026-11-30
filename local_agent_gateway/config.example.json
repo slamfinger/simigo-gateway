@@ -67,5 +67,10 @@
     "command_timeout_seconds": 30,
     "max_note_chars": 50000,
     "max_tasks_per_poll": 1
+  },
+  "control_api": {
+    "enabled": false,
+    "port": 8765,
+    "max_request_bytes": 1000000
   }
 }

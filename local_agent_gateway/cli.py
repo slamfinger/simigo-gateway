@@ -23,7 +23,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor", help="verify GitHub, Qoder, Git, and sandbox access")
     commands.add_parser("once", help="poll the queue once and run eligible tasks")
-    commands.add_parser("serve", help="poll continuously")
+    commands.add_parser("serve", help="poll SimiGo task slots continuously")
+    commands.add_parser(
+        "api-serve",
+        help="serve the authenticated loopback REST API for cloud task control",
+    )
     commands.add_parser("status", help="show local run state as JSON")
     commands.add_parser("slot-list", help="list active SimiGo task slots assigned to this session")
     commands.add_parser("slot-status", help="show local slot execution and feedback history")
@@ -61,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     try:
         config = load_config(args.config)
+        if args.command == "api-serve":
+            from .http_api import run_http_api
+            return run_http_api(config)
         service = Service(config)
     except Exception as error:
         print(f"configuration failed: {error}", file=sys.stderr)

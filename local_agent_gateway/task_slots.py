@@ -193,6 +193,7 @@ class TaskSlotClient:
         if not binary.is_absolute():
             raise TaskSlotError("sgo binary path must be absolute")
         environment = os.environ.copy()
+        environment.pop("LOCAL_AGENT_GATEWAY_API_KEY", None)
         environment["SIMIGO_HOME"] = str(self._check_database_path().parent)
         try:
             completed = subprocess.run(

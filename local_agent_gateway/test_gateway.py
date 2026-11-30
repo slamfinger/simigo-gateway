@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from local_agent_gateway.github import Issue, redact, render_comments
+from local_agent_gateway.http_api import APIError, GatewayRESTAPI, valid_bearer
 from local_agent_gateway.information_space import (
     InformationSpaceClient,
     InformationSpaceError,
@@ -119,7 +120,7 @@ class GatewayTestCase(unittest.TestCase):
         self.write_config()
 
     def write_config(self, *, checks=None, include_diff=False, information_space=None,
-                     task_slots=None, executor_kind="qoder") -> None:
+                     task_slots=None, control_api=None, executor_kind="qoder") -> None:
         self.config_path.write_text(json.dumps({
             "github_repo": "example/private-queue",
             "github_label": "agent-task",
@@ -136,6 +137,7 @@ class GatewayTestCase(unittest.TestCase):
             "include_diff": include_diff,
             "information_space": information_space or {},
             "task_slots": task_slots or {},
+            "control_api": control_api or {},
             "projects": {
                 "simigo": {
                     "repository": str(self.repo.root),
@@ -430,6 +432,23 @@ class StoreTests(GatewayTestCase):
             store.claim(1, "task", "changed", "simigo", "analyze")
         with self.assertRaises(TaskConflict):
             store.claim(2, "task", "hash", "simigo", "analyze")
+
+    def test_api_dispatch_idempotency_journal_is_durable_and_fail_closed(self) -> None:
+        store = Store(self.root / "store")
+        self.addCleanup(store.close)
+        state, saved = store.begin_api_operation("dispatch-test-0001", "sha256-one")
+        self.assertEqual("new", state)
+        self.assertIsNone(saved)
+        state, saved = store.begin_api_operation("dispatch-test-0001", "sha256-one")
+        self.assertEqual("in_progress", state)
+        self.assertIsNone(saved)
+        with self.assertRaises(TaskConflict):
+            store.begin_api_operation("dispatch-test-0001", "different-sha")
+        response = {"_http_status": 200, "dispatched": True, "ticket": "ticket"}
+        store.complete_api_operation("dispatch-test-0001", response)
+        state, replay = store.begin_api_operation("dispatch-test-0001", "sha256-one")
+        self.assertEqual("completed", state)
+        self.assertEqual(response, replay)
 
     def test_rejection_is_reported_once_per_body(self) -> None:
         store = Store(self.root / "store")
@@ -1214,8 +1233,9 @@ class TaskSlotClientTests(GatewayTestCase):
             captured["env"] = kwargs["env"]
             return subprocess.CompletedProcess(command, 0, "created slot-4", "")
 
-        with patch("local_agent_gateway.task_slots.subprocess.run", side_effect=fake_run):
-            output = client.publish(
+        with patch.dict(os.environ, {"LOCAL_AGENT_GATEWAY_API_KEY": "private-api-test-token"}, clear=False):
+            with patch("local_agent_gateway.task_slots.subprocess.run", side_effect=fake_run):
+                output = client.publish(
                 ticket="test-task", note=TASK_BODY, base="HEAD",
                 exclusive_keys=("worktree:/tmp/one", ":8000"), lease_minutes=90,
             )
@@ -1225,6 +1245,7 @@ class TaskSlotClientTests(GatewayTestCase):
         self.assertIn("worktree:/tmp/one,:8000", captured["command"])
         self.assertIn(TASK_BODY, captured["command"])
         self.assertEqual(str(database.resolve().parent), captured["env"]["SIMIGO_HOME"])
+        self.assertNotIn("LOCAL_AGENT_GATEWAY_API_KEY", captured["env"])
 
     def test_sgo_exclusive_conflict_is_returned_as_blocked_error(self) -> None:
         database = self.root / "simigo.sqlite3"
@@ -1469,6 +1490,278 @@ class TaskSlotServiceTests(GatewayTestCase):
         self.assertEqual(0, slots.set_state_calls)
         self.assertEqual(0, slots.release_calls)
         self.assertEqual("superseded_feedback", store.get_slot_run("slot-one")["status"])
+
+
+class ControlAPIConfigTests(GatewayTestCase):
+    def test_control_api_requires_task_slots(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.write_config(control_api={"enabled": True})
+
+    def test_control_api_defaults_disabled_and_has_bounded_port(self) -> None:
+        self.write_config()
+        self.assertFalse(self.config.control_api.enabled)
+        self.write_config(
+            task_slots={
+                "enabled": True,
+                "database_path": str(self.root / "simigo.sqlite3"),
+                "sgo_binary": str(self.root / "bin" / "sgo"),
+            },
+            control_api={"enabled": True, "port": 8877, "max_request_bytes": 250000},
+        )
+        self.assertTrue(self.config.control_api.enabled)
+        self.assertEqual(8877, self.config.control_api.port)
+        self.assertEqual(250000, self.config.control_api.max_request_bytes)
+
+
+class GatewayRESTAPITests(GatewayTestCase):
+    def make_api(self):
+        self.write_config(task_slots={
+            "enabled": True,
+            "database_path": str(self.root / "simigo.sqlite3"),
+            "sgo_binary": str(self.root / "bin" / "sgo"),
+            "session": "worker-a",
+        })
+        now = datetime.now(timezone.utc).isoformat()
+        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        first = TaskSlot(
+            slot_id="slot-api-1", ticket="test-task", session="worker-a",
+            state="claimed", base="HEAD", pr="", branch="", commit_sha="",
+            note=TASK_BODY, claimed_at=now, lease_until=future,
+            released_at="", verdict="",
+        )
+        foreign = replace(first, slot_id="slot-api-foreign", ticket="foreign-task", session="worker-b")
+
+        class FakeSlots:
+            def __init__(self):
+                self.rows = [first, foreign]
+                self.published = []
+                self.dispatched = []
+
+            def doctor(self):
+                return {
+                    "session": "worker-a", "schema_version": 4,
+                    "exclusive_key_unique": True,
+                }
+
+            def list_active(self, *, session=None):
+                return [
+                    row for row in self.rows
+                    if session is None or row.session == session
+                ]
+
+            def get_slot(self, slot_id):
+                return next((row for row in self.rows if row.slot_id == slot_id), None)
+
+            def publish(self, *, ticket, note, base, exclusive_keys=(), lease_minutes=None):
+                self.published.append({
+                    "ticket": ticket, "note": note, "base": base,
+                    "exclusive_keys": tuple(exclusive_keys), "lease_minutes": lease_minutes,
+                })
+                created = replace(
+                    first, slot_id="slot-api-published", ticket=ticket,
+                    note=note, base=base, state="claimed",
+                )
+                self.rows.append(created)
+                return "created slot-api-published"
+
+            def dispatch(self, *, ticket, note=None, lease_minutes=None):
+                self.dispatched.append({
+                    "ticket": ticket, "note": note, "lease_minutes": lease_minutes,
+                })
+                current = next((row for row in self.rows if row.ticket == ticket), None)
+                if current is None:
+                    raise TaskSlotError("ticket not found")
+                updated = replace(
+                    current, slot_id="slot-api-dispatched", state="claimed",
+                    note=note if note is not None else current.note,
+                    claimed_at="new-claim-generation",
+                )
+                index = self.rows.index(current)
+                self.rows[index] = updated
+                return "redispatched slot-api-dispatched"
+
+        api_operations = {}
+
+        class FakeStore:
+            def __init__(self):
+                self.closed = False
+                self.operations = api_operations
+
+            def begin_api_operation(self, key, request_sha256):
+                existing = self.operations.get(key)
+                if existing is None:
+                    self.operations[key] = {
+                        "request_sha256": request_sha256,
+                        "status": "in_progress",
+                        "response": None,
+                    }
+                    return "new", None
+                if existing["request_sha256"] != request_sha256:
+                    raise TaskConflict("Idempotency-Key was already used for a different request")
+                if existing["status"] == "completed":
+                    return "completed", existing["response"]
+                return "in_progress", None
+
+            def complete_api_operation(self, key, response):
+                self.operations[key]["status"] = "completed"
+                self.operations[key]["response"] = response
+
+            def get_slot_run(self, slot_id):
+                if slot_id != "slot-api-1":
+                    return None
+                return {
+                    "slot_id": slot_id, "ticket": "test-task", "session": "worker-a",
+                    "claimed_at": first.claimed_at, "status": "succeeded",
+                    "attempts": 1, "started_at": now, "finished_at": future,
+                    "archive_sha256": "deadbeef", "verdict": "DELIVERED: evidence",
+                    "target_state": "delivered", "error": "",
+                    "result_json": json.dumps({
+                        "task_id": "test-task", "project": "simigo", "mode": "analyze",
+                        "status": "succeeded", "base_commit": "abc123",
+                        "codex_session_id": "private-thread-id",
+                        "worktree_path": "/private/user/worktree",
+                        "archive_sha256": "deadbeef",
+                        "checks": [{
+                            "name": "unit", "exit_code": 0, "status": "passed",
+                            "log_path": "/private/user/evidence/check.log",
+                        }],
+                    }),
+                }
+
+            def close(self):
+                self.closed = True
+
+        fake_slots = FakeSlots()
+        api = GatewayRESTAPI(
+            self.config,
+            task_slots=fake_slots,
+            store_factory=FakeStore,
+        )
+        return api, fake_slots
+
+    def test_health_and_task_list_are_scoped_to_the_worker_session(self) -> None:
+        api, _ = self.make_api()
+        status, health = api.handle("GET", "/healthz")
+        self.assertEqual(200, status)
+        self.assertEqual("ready", health["status"])
+        status, listing = api.handle("GET", "/v1/tasks?limit=10")
+        self.assertEqual(200, status)
+        self.assertEqual(1, listing["count"])
+        self.assertEqual(["slot-api-1"], [row["slot_id"] for row in listing["tasks"]])
+        self.assertNotIn("local-agent-task:v1", listing["tasks"][0]["note_preview"])
+
+    def test_get_task_and_execution_do_not_disclose_codex_or_absolute_paths(self) -> None:
+        api, _ = self.make_api()
+        status, task = api.handle("GET", "/v1/tasks/slot-api-1")
+        self.assertEqual(200, status)
+        self.assertIn("local-agent-task:v1", task["note"])
+        self.assertEqual("succeeded", task["execution"]["status"])
+        self.assertNotIn("private-thread-id", json.dumps(task))
+        self.assertNotIn("/private/user", json.dumps(task))
+        status, receipt = api.handle("GET", "/v1/tasks/slot-api-1/execution")
+        self.assertEqual(200, status)
+        self.assertEqual(0, receipt["result"]["checks"][0]["exit_code"])
+        self.assertNotIn("log_path", json.dumps(receipt))
+
+    def test_get_task_rejects_slot_owned_by_another_session(self) -> None:
+        api, _ = self.make_api()
+        with self.assertRaises(APIError) as caught:
+            api.handle("GET", "/v1/tasks/slot-api-foreign")
+        self.assertEqual(404, caught.exception.status)
+
+    def test_publish_validates_and_is_idempotent_after_lost_response(self) -> None:
+        api, slots = self.make_api()
+        body = {
+            "ticket": "new-task",
+            "base": "HEAD",
+            "note": TASK_BODY.replace('"test-task"', '"new-task"'),
+            "exclusive_keys": ["simigo-worktree", ":8000"],
+            "lease_minutes": 90,
+        }
+        status, response = api.handle("POST", "/v1/tasks", body)
+        self.assertEqual(201, status)
+        self.assertTrue(response["created"])
+        self.assertEqual("slot-api-published", response["task"]["slot_id"])
+        self.assertEqual(1, len(slots.published))
+        status, replay = api.handle("POST", "/v1/tasks", body)
+        self.assertEqual(200, status)
+        self.assertTrue(replay["idempotent_replay"])
+        self.assertEqual(1, len(slots.published))
+
+    def test_publish_rejects_ticket_mismatch_before_sgo(self) -> None:
+        api, slots = self.make_api()
+        with self.assertRaises(APIError) as caught:
+            api.handle("POST", "/v1/tasks", {
+                "ticket": "another-id", "base": "HEAD", "note": TASK_BODY,
+            })
+        self.assertEqual(422, caught.exception.status)
+        self.assertEqual([], slots.published)
+
+    def test_publish_maps_exclusive_key_blocked_to_conflict(self) -> None:
+        api, slots = self.make_api()
+
+        def blocked(**kwargs):
+            raise TaskSlotError("BLOCKED: :8000 is held")
+
+        slots.publish = blocked
+        with self.assertRaises(APIError) as caught:
+            api.handle("POST", "/v1/tasks", {
+                "ticket": "new-task",
+                "base": "HEAD",
+                "note": TASK_BODY.replace('"test-task"', '"new-task"'),
+                "exclusive_keys": [":8000"],
+            })
+        self.assertEqual(409, caught.exception.status)
+        self.assertIn("BLOCKED", str(caught.exception))
+
+    def test_dispatch_requires_one_active_ticket_and_creates_new_generation(self) -> None:
+        api, slots = self.make_api()
+        status, response = api.handle(
+            "POST", "/v1/tasks/test-task/dispatch",
+            {"lease_minutes": 120},
+            idempotency_key="dispatch-req-0001",
+        )
+        self.assertEqual(200, status)
+        self.assertTrue(response["dispatched"])
+        self.assertEqual(120, slots.dispatched[0]["lease_minutes"])
+        replay_status, replay = api.handle(
+            "POST", "/v1/tasks/test-task/dispatch",
+            {"lease_minutes": 120},
+            idempotency_key="dispatch-req-0001",
+        )
+        self.assertEqual(200, replay_status)
+        self.assertTrue(replay["idempotent_replay"])
+        self.assertEqual(1, len(slots.dispatched))
+        with self.assertRaises(APIError) as caught:
+            api.handle("POST", "/v1/tasks/missing-task/dispatch", {})
+        self.assertEqual(400, caught.exception.status)
+        with self.assertRaises(APIError) as caught:
+            api.handle(
+                "POST", "/v1/tasks/test-task/dispatch",
+                {"lease_minutes": 90},
+                idempotency_key="dispatch-req-0001",
+            )
+        self.assertEqual(409, caught.exception.status)
+
+    def test_api_rejects_extra_request_fields_and_bad_list_limits(self) -> None:
+        api, _ = self.make_api()
+        with self.assertRaises(APIError) as caught:
+            api.handle("GET", "/v1/tasks?limit=all")
+        self.assertEqual(400, caught.exception.status)
+        with self.assertRaises(APIError) as caught:
+            api.handle("POST", "/v1/tasks", {
+                "ticket": "x", "base": "HEAD", "note": TASK_BODY, "shell": "whoami",
+            })
+        self.assertEqual(400, caught.exception.status)
+
+    def test_bearer_auth_requires_one_exact_nonempty_header(self) -> None:
+        token = "x" * 64
+        self.assertTrue(valid_bearer([f"Bearer {token}"], token))
+        self.assertFalse(valid_bearer([], token))
+        self.assertFalse(valid_bearer([f"Bearer {token}", f"Bearer {token}"], token))
+        self.assertFalse(valid_bearer([token], token))
+        self.assertFalse(valid_bearer([f"Bearer {token}x"], token))
+
 
 class EvidenceTests(GatewayTestCase):
     def test_redaction(self) -> None:

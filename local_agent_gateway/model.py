@@ -93,6 +93,13 @@ class TaskSlotConfig:
 
 
 @dataclass(frozen=True)
+class ControlAPIConfig:
+    enabled: bool
+    port: int
+    max_request_bytes: int
+
+
+@dataclass(frozen=True)
 class GatewayConfig:
     github_repo: str
     github_label: str
@@ -111,6 +118,7 @@ class GatewayConfig:
     executor: ExecutorConfig
     information_space: InformationSpaceConfig
     task_slots: TaskSlotConfig
+    control_api: ControlAPIConfig
 
 
 @dataclass(frozen=True)
@@ -190,7 +198,7 @@ def load_config(path: Path) -> GatewayConfig:
         "github_repo", "github_label", "trusted_authors", "state_dir", "worktree_root",
         "evidence_root", "poll_seconds", "task_timeout_seconds", "check_timeout_seconds",
         "default_max_turns", "max_comment_chars", "max_comment_chunks", "include_diff",
-        "projects", "executor", "information_space", "task_slots",
+        "projects", "executor", "information_space", "task_slots", "control_api",
     }
     unknown = set(root) - allowed
     if unknown:
@@ -339,6 +347,25 @@ def load_config(path: Path) -> GatewayConfig:
         ),
     )
 
+    control_api_raw = _object(root.get("control_api", {}), "control_api")
+    control_api_keys = {"enabled", "port", "max_request_bytes"}
+    unknown_control_api = set(control_api_raw) - control_api_keys
+    if unknown_control_api:
+        raise ConfigError(f"unknown control_api keys: {', '.join(sorted(unknown_control_api))}")
+    control_api_enabled = control_api_raw.get("enabled", False)
+    if not isinstance(control_api_enabled, bool):
+        raise ConfigError("control_api.enabled must be a boolean")
+    control_api = ControlAPIConfig(
+        enabled=control_api_enabled,
+        port=_integer(control_api_raw.get("port", 8765), "control_api.port", 1024, 65535),
+        max_request_bytes=_integer(
+            control_api_raw.get("max_request_bytes", 1_000_000),
+            "control_api.max_request_bytes", 1024, 2_000_000,
+        ),
+    )
+    if control_api.enabled and not task_slots.enabled:
+        raise ConfigError("control_api.enabled requires task_slots.enabled=true")
+
     include_diff = root.get("include_diff", False)
     if not isinstance(include_diff, bool):
         raise ConfigError("include_diff must be a boolean")
@@ -378,6 +405,7 @@ def load_config(path: Path) -> GatewayConfig:
         executor=executor,
         information_space=information_space,
         task_slots=task_slots,
+        control_api=control_api,
     )
 
 

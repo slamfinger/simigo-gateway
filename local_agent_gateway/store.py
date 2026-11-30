@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +78,17 @@ class Store:
                 verdict TEXT,
                 result_json TEXT,
                 target_state TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS api_operations (
+                idempotency_key TEXT PRIMARY KEY,
+                request_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT,
                 created_at TEXT NOT NULL
             )
             """
@@ -165,6 +177,46 @@ class Store:
             )
             return True
 
+
+    def begin_api_operation(self, idempotency_key: str, request_sha256: str) -> tuple[str, dict[str, Any] | None]:
+        """Persist a dispatch intent before calling sgo; an in-flight retry never repeats it."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            existing = self.connection.execute(
+                "SELECT request_sha256, status, response_json FROM api_operations WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_sha256"] != request_sha256:
+                    raise TaskConflict("Idempotency-Key was already used for a different request")
+                if existing["status"] == "completed" and existing["response_json"]:
+                    return "completed", json.loads(existing["response_json"])
+                return "in_progress", None
+            self.connection.execute(
+                """
+                INSERT INTO api_operations (
+                    idempotency_key, request_sha256, status, response_json, created_at
+                ) VALUES (?, ?, 'in_progress', NULL, ?)
+                """,
+                (idempotency_key, request_sha256, utc_now()),
+            )
+            return "new", None
+
+    def complete_api_operation(
+        self, idempotency_key: str, response: dict[str, Any],
+    ) -> None:
+        encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE api_operations
+                   SET status = 'completed', response_json = ?
+                 WHERE idempotency_key = ? AND status = 'in_progress'
+                """,
+                (encoded, idempotency_key),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(idempotency_key)
 
     def claim_slot(self, slot_id: str, ticket: str, session: str, claimed_at: str,
                    payload_sha256: str) -> bool:
