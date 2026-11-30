@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from local_agent_gateway.github import Issue, redact, render_comments
+from local_agent_gateway.model import (
+    ConfigError,
+    TaskError,
+    forbidden_path,
+    load_config,
+    normalize_repo_path,
+    parse_task,
+)
+from local_agent_gateway.runner import CommandResult, Runner, write_sandbox_profile
+from local_agent_gateway.service import Service
+from local_agent_gateway.store import Store, TaskConflict
+
+
+TASK_BODY = """<!-- local-agent-task:v1
+{
+  "task_id": "test-task",
+  "project": "simigo",
+  "mode": "analyze",
+  "acceptance": ["No files change"],
+  "checks": ["diff-check"],
+  "max_turns": 3
+}
+-->
+Inspect the repository without changing files.
+"""
+
+
+class Repo:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.run("init", "-q")
+        self.run("config", "user.name", "Gateway Test")
+        self.run("config", "user.email", "gateway@example.invalid")
+        (root / "README.md").write_text("baseline\n", encoding="utf-8")
+        self.run("add", "README.md")
+        self.run("commit", "-q", "-m", "baseline")
+
+    def run(self, *args: str) -> None:
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+
+class FakeExecutor:
+    def __init__(self, behavior=None) -> None:
+        self.behavior = behavior
+        self.calls = 0
+
+    def preflight(self) -> None:
+        pass
+
+    def run(self, task, worktree, evidence_dir, profile):
+        self.calls += 1
+        if self.behavior:
+            self.behavior(task, worktree, evidence_dir)
+        return CommandResult(0)
+
+
+class FakeGitHub:
+    def __init__(self, issues=()) -> None:
+        self.issues = list(issues)
+        self.comments: list[tuple[int, str]] = []
+        self.markers: set[str] = set()
+
+    def open_tasks(self, label):
+        return self.issues
+
+    def comment(self, issue_number, body, *, marker=None):
+        if marker and marker in self.markers:
+            return False
+        self.comments.append((issue_number, body))
+        if marker:
+            self.markers.add(marker)
+        return True
+
+    def has_comment(self, issue_number, marker):
+        return marker in self.markers
+
+    def doctor(self):
+        pass
+
+
+class GatewayTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="local-agent-gateway-test.")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = Repo(self.root / "source")
+        self.config_path = self.root / "config.json"
+        self.write_config()
+
+    def write_config(self, *, checks=None, include_diff=False) -> None:
+        self.config_path.write_text(json.dumps({
+            "github_repo": "example/private-queue",
+            "github_label": "agent-task",
+            "trusted_authors": ["trusted-user"],
+            "state_dir": str(self.root / "state"),
+            "worktree_root": str(self.root / "worktrees"),
+            "evidence_root": str(self.root / "evidence"),
+            "poll_seconds": 5,
+            "task_timeout_seconds": 30,
+            "check_timeout_seconds": 10,
+            "default_max_turns": 5,
+            "max_comment_chars": 2000,
+            "max_comment_chunks": 4,
+            "include_diff": include_diff,
+            "projects": {
+                "simigo": {
+                    "repository": str(self.repo.root),
+                    "base_ref": "HEAD",
+                    "forbidden_paths": [".git", ".git/**", ".github/workflows/**", ".env", "**/.env"],
+                    "checks": checks or {},
+                }
+            },
+            "executor": {
+                "kind": "qoder",
+                "binary": "/usr/bin/true",
+                "config_dir": str(self.root / "qoder-config"),
+                "read_allowlist": ["/System", "/usr", "/Library", "/Applications"],
+            },
+        }), encoding="utf-8")
+        self.config = load_config(self.config_path)
+
+    def task(self, *, mode="analyze", checks=None, task_id="test-task"):
+        payload = {
+            "task_id": task_id,
+            "project": "simigo",
+            "mode": mode,
+            "acceptance": ["Task is complete"],
+            "checks": ["diff-check"] if checks is None else checks,
+            "max_turns": 3,
+        }
+        body = "<!-- local-agent-task:v1\n" + json.dumps(payload) + "\n-->\nDo the task."
+        return parse_task(body, self.config)
+
+    def run_task(self, task, behavior=None, check_runner=None):
+        executor = FakeExecutor(behavior)
+        runner = Runner(self.config, executor=executor, check_runner=check_runner)
+        return runner.run(task), executor
+
+
+class TaskParsingTests(GatewayTestCase):
+    def test_valid_task(self) -> None:
+        task = parse_task(TASK_BODY, self.config)
+        self.assertEqual("test-task", task.task_id)
+        self.assertEqual("analyze", task.mode)
+        self.assertIn("Inspect the repository", task.prompt)
+
+    def test_rejects_unknown_fields_and_unapproved_checks(self) -> None:
+        payload = json.loads(TASK_BODY.split("<!-- local-agent-task:v1\n", 1)[1].split("\n-->", 1)[0])
+        payload["shell"] = "rm -rf /"
+        body = "<!-- local-agent-task:v1\n" + json.dumps(payload) + "\n-->\nDo it."
+        with self.assertRaises(TaskError):
+            parse_task(body, self.config)
+        payload = json.loads(TASK_BODY.split("<!-- local-agent-task:v1\n", 1)[1].split("\n-->", 1)[0])
+        payload["checks"] = ["run-anything"]
+        body = "<!-- local-agent-task:v1\n" + json.dumps(payload) + "\n-->\nDo it."
+        with self.assertRaises(TaskError):
+            parse_task(body, self.config)
+
+    def test_rejects_multiple_blocks_and_empty_prompt(self) -> None:
+        with self.assertRaises(TaskError):
+            parse_task(TASK_BODY + TASK_BODY, self.config)
+        block = TASK_BODY.split("-->", 1)[0] + "-->"
+        with self.assertRaises(TaskError):
+            parse_task(block, self.config)
+
+    def test_rejects_unknown_nested_config_keys(self) -> None:
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["projects"]["simigo"]["forbidden_path"] = []
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            load_config(self.config_path)
+
+    def test_path_policy(self) -> None:
+        self.assertTrue(forbidden_path(".github/workflows/ci.yml", (".github/workflows/**",)))
+        self.assertTrue(forbidden_path("nested/.env", ("**/.env",)))
+        self.assertFalse(forbidden_path("Sources/App.swift", (".github/workflows/**",)))
+        for value in ("../secret", "/absolute", "a/../../b", "a\\b"):
+            with self.assertRaises(ValueError):
+                normalize_repo_path(value)
+
+
+class StoreTests(GatewayTestCase):
+    def test_idempotent_claim_and_conflict(self) -> None:
+        store = Store(self.root / "store")
+        self.addCleanup(store.close)
+        self.assertTrue(store.claim(1, "task", "hash", "simigo", "analyze"))
+        self.assertFalse(store.claim(1, "task", "hash", "simigo", "analyze"))
+        with self.assertRaises(TaskConflict):
+            store.claim(1, "task", "changed", "simigo", "analyze")
+
+    def test_rejection_is_reported_once_per_body(self) -> None:
+        store = Store(self.root / "store")
+        self.addCleanup(store.close)
+        self.assertTrue(store.claim_rejection(2, "one", "bad task"))
+        self.assertFalse(store.claim_rejection(2, "one", "bad task"))
+        self.assertTrue(store.claim_rejection(2, "two", "still bad"))
+
+
+class RunnerTests(GatewayTestCase):
+    def test_analyze_without_changes_succeeds(self) -> None:
+        result, executor = self.run_task(self.task())
+        self.assertEqual(1, executor.calls)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual([], result["changed_paths"])
+        self.assertTrue(Path(result["archive_path"]).is_file())
+        self.assertEqual(64, len(result["archive_sha256"]))
+
+    def test_implement_collects_tracked_and_untracked_evidence(self) -> None:
+        def behavior(task, worktree, evidence_dir):
+            (worktree / "README.md").write_text("changed\n", encoding="utf-8")
+            (worktree / "new.txt").write_text("new evidence\n", encoding="utf-8")
+        result, _ = self.run_task(self.task(mode="implement"), behavior)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual(["README.md", "new.txt"], result["changed_paths"])
+        evidence = Path(result["evidence_dir"])
+        self.assertIn("+changed", (evidence / "changes.patch").read_text(encoding="utf-8"))
+        self.assertEqual("new evidence\n", (evidence / "untracked/new.txt").read_text(encoding="utf-8"))
+
+    def test_forbidden_change_blocks_before_checks(self) -> None:
+        def behavior(task, worktree, evidence_dir):
+            (worktree / ".env").write_text("SECRET=value\n", encoding="utf-8")
+        called = []
+        result, _ = self.run_task(
+            self.task(mode="implement"),
+            behavior,
+            lambda *args: called.append(args) or CommandResult(0),
+        )
+        self.assertEqual("blocked", result["status"])
+        self.assertEqual([], called)
+        self.assertTrue(any("forbidden path" in item for item in result["policy_violations"]))
+
+    def test_analyze_mode_blocks_changes(self) -> None:
+        def behavior(task, worktree, evidence_dir):
+            (worktree / "README.md").write_text("changed\n", encoding="utf-8")
+        result, _ = self.run_task(self.task(), behavior)
+        self.assertEqual("blocked", result["status"])
+
+    def test_symlink_escape_is_blocked(self) -> None:
+        outside = self.root / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        def behavior(task, worktree, evidence_dir):
+            (worktree / "link.txt").symlink_to(outside)
+        result, _ = self.run_task(self.task(mode="implement"), behavior)
+        self.assertEqual("blocked", result["status"])
+        self.assertTrue(any("outside the worktree" in item for item in result["policy_violations"]))
+
+    def test_check_failure_fails_run(self) -> None:
+        self.write_config(checks={"unit": ["python3", "-c", "raise SystemExit(1)"]})
+        def check(project, name, argv, worktree, evidence_dir, profile, timeout):
+            path = evidence_dir / "checks" / f"{name}.log"
+            path.write_text("failure\n", encoding="utf-8")
+            return CommandResult(1)
+        result, _ = self.run_task(self.task(checks=["unit"]), check_runner=check)
+        self.assertEqual("failed", result["status"])
+        self.assertEqual(1, result["checks"][-1]["exit_code"])
+
+    def test_successful_check_log_is_preserved(self) -> None:
+        self.write_config(checks={"unit": ["python3", "-c", "pass"]})
+        def check(project, name, argv, worktree, runtime_dir, profile, timeout):
+            log = runtime_dir / "checks" / f"{name}.log"
+            log.write_text("passed\n", encoding="utf-8")
+            return CommandResult(0)
+        result, _ = self.run_task(self.task(checks=["unit"]), check_runner=check)
+        self.assertEqual("succeeded", result["status"])
+        log = next(item for item in result["checks"] if item["name"] == "unit")
+        self.assertEqual("passed\n", Path(log["log_path"]).read_text(encoding="utf-8"))
+
+    def test_runtime_symlink_cannot_overwrite_host_evidence(self) -> None:
+        victim = self.root / "victim.txt"
+        victim.write_text("unchanged\n", encoding="utf-8")
+        def behavior(task, worktree, runtime_dir):
+            output = runtime_dir / "executor-output.jsonl"
+            output.write_text("payload\n", encoding="utf-8")
+            output.unlink()
+            output.symlink_to(victim)
+        result, _ = self.run_task(self.task(), behavior)
+        self.assertEqual("failed", result["status"])
+        self.assertIn("evidence copy failed", result["error"])
+        self.assertEqual("unchanged\n", victim.read_text(encoding="utf-8"))
+
+    def test_real_sandbox_allows_worktree_and_denies_outside_write(self) -> None:
+        outside = self.repo.root / "should-not-write.txt"
+        allowed_code = "from pathlib import Path; Path('allowed.txt').write_text('ok')"
+        denied_code = f"from pathlib import Path; Path({str(outside)!r}).write_text('bad')"
+        self.write_config(checks={
+            "sandbox-allowed": ["python3", "-c", allowed_code],
+            "sandbox-denied": ["python3", "-c", denied_code],
+        })
+        runner = Runner(self.config, executor=FakeExecutor())
+        result = runner.run(self.task(mode="implement", checks=["sandbox-allowed", "sandbox-denied"]))
+        self.assertEqual("failed", result["status"])
+        self.assertFalse(outside.exists())
+        allowed = next(check for check in result["checks"] if check["name"] == "sandbox-allowed")
+        self.assertEqual(0, allowed["exit_code"])
+        denied = next(check for check in result["checks"] if check["name"] == "sandbox-denied")
+        self.assertNotEqual(0, denied["exit_code"])
+
+    def test_sandbox_profile_denies_git_metadata_writes_and_check_network(self) -> None:
+        profile = self.root / "check.sb"
+        write_sandbox_profile(profile, self.repo.root, self.root, (), allow_network=False)
+        text = profile.read_text(encoding="utf-8")
+        self.assertNotIn("(allow network*)", text)
+        self.assertIn('(allow file-read-data (literal "/"))', text)
+        self.assertIn("/private/var/db/timezone", text)
+        self.assertIn('(allow file-write* (literal "/dev/null"))', text)
+        self.assertIn("(deny file-write*", text)
+        self.assertIn(".git", text)
+
+
+class ServiceTests(GatewayTestCase):
+    def test_untrusted_author_never_runs(self) -> None:
+        github = FakeGitHub([Issue(1, "task", TASK_BODY, "attacker", frozenset({"agent-task"}), "url")])
+        runner = Runner(self.config, executor=FakeExecutor(), check_runner=lambda *args: CommandResult(0))
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("skipped", service.process_issue(github.issues[0]))
+        self.assertEqual(0, runner.executor.calls)
+        self.assertEqual([], github.comments)
+
+    def test_valid_issue_runs_once_and_reports(self) -> None:
+        issue = Issue(2, "task", TASK_BODY, "trusted-user", frozenset({"agent-task"}), "https://example.invalid/2")
+        github = FakeGitHub([issue])
+        runner = Runner(self.config, executor=FakeExecutor(), check_runner=lambda *args: CommandResult(0))
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("succeeded", service.process_issue(issue))
+        self.assertEqual("duplicate", service.process_issue(issue))
+        self.assertEqual(1, runner.executor.calls)
+        self.assertGreaterEqual(len(github.comments), 1)
+        self.assertTrue(all(issue_number == 2 for issue_number, _ in github.comments))
+        self.assertIn("Status:** `succeeded`", github.comments[0][1])
+        self.assertEqual("succeeded", store.get("test-task")["status"])
+
+    def test_partial_reporting_resumes_without_rerunning_executor(self) -> None:
+        issue = Issue(4, "task", TASK_BODY, "trusted-user", frozenset({"agent-task"}), "url")
+        class FailOnceGitHub(FakeGitHub):
+            failed = False
+            def comment(self, issue_number, body, *, marker=None):
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("temporary reporting failure")
+                return super().comment(issue_number, body, marker=marker)
+        github = FailOnceGitHub([issue])
+        runner = Runner(self.config, executor=FakeExecutor(), check_runner=lambda *args: CommandResult(0))
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(self.config, github=github, runner=runner, store=store)
+        with self.assertRaises(RuntimeError):
+            service.process_issue(issue)
+        self.assertEqual("duplicate", service.process_issue(issue))
+        self.assertEqual(1, runner.executor.calls)
+        self.assertGreater(len(github.comments), 1)
+        self.assertEqual([], store.pending_comments("test-task"))
+
+    def test_invalid_issue_is_blocked_and_reported_once(self) -> None:
+        issue = Issue(3, "bad", "not a task", "trusted-user", frozenset({"agent-task"}), "url")
+        github = FakeGitHub([issue])
+        runner = Runner(self.config, executor=FakeExecutor())
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("blocked", service.process_issue(issue))
+        self.assertEqual("blocked", service.process_issue(issue))
+        self.assertEqual(1, len(github.comments))
+        self.assertEqual(0, runner.executor.calls)
+
+
+class EvidenceTests(GatewayTestCase):
+    def test_redaction(self) -> None:
+        token = "ghp_" + "A" * 36
+        text = f"Authorization: Bearer {token}\napi_key=supersecret\n"
+        redacted = redact(text)
+        self.assertNotIn(token, redacted)
+        self.assertNotIn("supersecret", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_report_uses_local_archive_and_never_claims_publication(self) -> None:
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        result = {
+            "task_id": "task", "mode": "analyze", "status": "succeeded",
+            "evidence_dir": str(evidence), "changed_paths": [], "checks": [],
+        }
+        comments = render_comments(result, self.config, "url")
+        text = "\n".join(comments)
+        self.assertIn("No commit, push, pull request, merge", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import hashlib
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .github import GitHub, Issue, redact, render_comments, split_text
+from .model import ConfigError, GatewayConfig, TaskError, parse_task
+from .runner import Runner
+from .store import Store, TaskConflict
+
+
+class Service:
+    def __init__(self, config: GatewayConfig, *, github: GitHub | None = None,
+                 runner: Runner | None = None, store: Store | None = None) -> None:
+        self.config = config
+        self.github = github or GitHub(config.github_repo)
+        self.runner = runner or Runner(config)
+        self.store = store or Store(config.state_dir)
+
+    def close(self) -> None:
+        self.store.close()
+
+    def doctor(self) -> None:
+        self.github.doctor()
+        self.runner.executor.preflight()
+        if not Path("/usr/bin/sandbox-exec").is_file():
+            raise RuntimeError("macOS sandbox-exec is unavailable")
+        for name, project in self.config.projects.items():
+            from .runner import _git
+            top_level = _git(project.repository, "rev-parse", "--show-toplevel").stdout.decode().strip()
+            if Path(top_level).resolve() != project.repository.resolve():
+                raise RuntimeError(f"project {name} repository is not a Git worktree root")
+
+    def _queue_comments(self, task_id: str, sections: list[str]) -> int:
+        chunks: list[str] = []
+        for section in sections:
+            chunks.extend(split_text(redact(section), self.config.max_comment_chars))
+        omitted = 0
+        if len(chunks) > self.config.max_comment_chunks:
+            omitted = len(chunks) - self.config.max_comment_chunks
+            chunks = chunks[:self.config.max_comment_chunks]
+            chunks[-1] += (
+                f"\n\n_{omitted} additional evidence chunk(s) omitted from GitHub; "
+                "the complete local archive is listed above._"
+            )
+        comments = [
+            (index, f"local-agent-gateway:{task_id}:chunk:{index}", chunk)
+            for index, chunk in enumerate(chunks, start=1)
+        ]
+        self.store.queue_comments(task_id, comments)
+        return len(comments)
+
+    def _post_pending(self, issue_number: int, task_id: str) -> int:
+        for row in self.store.pending_comments(task_id):
+            self.github.comment(issue_number, row["body"], marker=row["marker"])
+            self.store.mark_comment_posted(task_id, row["chunk_index"])
+        count = self.store.posted_comment_count(task_id)
+        self.store.mark_reported(task_id, count)
+        return count
+
+    def _report_rejection(self, issue: Issue, body_hash: str, reason: str) -> None:
+        self.store.claim_rejection(issue.number, body_hash, reason)
+        rejection = self.store.get_rejection(issue.number)
+        if rejection is None or rejection["reported_at"]:
+            return
+        marker = f"local-agent-gateway-rejection:{issue.number}:{body_hash[:12]}"
+        self.github.comment(
+            issue.number,
+            "## Local Agent Gateway\n\n**Status:** `blocked`\n\n"
+            f"Task validation failed: {redact(reason)}\n\nNo executor was started.",
+            marker=marker,
+        )
+        self.store.mark_rejection_reported(issue.number)
+
+    def process_issue(self, issue: Issue) -> str:
+        if issue.author.lower() not in self.config.trusted_authors:
+            print(f"skip issue #{issue.number}: untrusted author {issue.author}", file=sys.stderr)
+            return "skipped"
+        body_hash = hashlib.sha256(issue.body.encode("utf-8")).hexdigest()
+        try:
+            task = parse_task(issue.body, self.config)
+        except (TaskError, ConfigError) as error:
+            self._report_rejection(issue, body_hash, str(error))
+            return "blocked"
+        payload_hash = hashlib.sha256(task.payload_sha256_input.encode("utf-8")).hexdigest()
+        try:
+            claimed = self.store.claim(
+                issue.number, task.task_id, payload_hash, task.project, task.mode
+            )
+        except TaskConflict as error:
+            self._report_rejection(issue, body_hash, str(error))
+            return "blocked"
+        if not claimed:
+            existing = self.store.get(task.task_id)
+            if existing and existing["status"] in {"succeeded", "failed", "blocked"}:
+                if self.store.pending_comments(task.task_id):
+                    self._post_pending(issue.number, task.task_id)
+            return "duplicate"
+        self.store.set_running(task.task_id)
+        try:
+            result = self.runner.run(task)
+        except Exception as error:
+            evidence_dir = self.config.evidence_root / f"failed-{task.task_id}-{body_hash[:8]}"
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            result = {
+                "task_id": task.task_id, "project": task.project, "mode": task.mode,
+                "status": "failed", "error": f"{type(error).__name__}: {error}",
+                "worktree_path": str(self.config.worktree_root / task.task_id),
+                "evidence_dir": str(evidence_dir), "changed_paths": [], "checks": [],
+            }
+        self.store.finish(
+            task.task_id,
+            result["status"],
+            base_commit=result.get("base_commit"),
+            worktree_path=result.get("worktree_path"),
+            evidence_dir=result.get("evidence_dir"),
+            archive_path=result.get("archive_path"),
+            archive_sha256=result.get("archive_sha256"),
+            error=result.get("error"),
+        )
+        try:
+            self._queue_comments(task.task_id, render_comments(result, self.config, issue.url))
+            self._post_pending(issue.number, task.task_id)
+        except Exception as error:
+            self.store.update(task.task_id, error=f"reporting failed: {error}")
+            raise
+        print(f"issue #{issue.number}: {result['status']} ({task.task_id})")
+        return result["status"]
+
+    def once(self) -> bool:
+        ok = True
+        for issue in self.github.open_tasks(self.config.github_label):
+            try:
+                status = self.process_issue(issue)
+                if status in {"failed", "blocked"}:
+                    ok = False
+            except Exception as error:
+                ok = False
+                print(f"issue #{issue.number} failed: {type(error).__name__}: {error}", file=sys.stderr)
+        return ok
+
+    def serve(self) -> None:
+        while True:
+            try:
+                self.once()
+            except Exception as error:
+                print(f"poll failed: {type(error).__name__}: {error}", file=sys.stderr)
+            time.sleep(self.config.poll_seconds)
+
+    def status(self) -> list[dict[str, Any]]:
+        return self.store.list()

@@ -1,0 +1,50 @@
+{
+  "github_repo": "your-github-user/task-queue",
+  "github_label": "agent-task",
+  "trusted_authors": ["your-github-login"],
+  "state_dir": "~/.local/state/local-agent-gateway",
+  "worktree_root": "~/.local/state/local-agent-gateway/worktrees",
+  "evidence_root": "~/.local/state/local-agent-gateway/evidence",
+  "poll_seconds": 30,
+  "task_timeout_seconds": 1800,
+  "check_timeout_seconds": 600,
+  "default_max_turns": 20,
+  "max_comment_chars": 50000,
+  "max_comment_chunks": 3,
+  "include_diff": false,
+  "projects": {
+    "example": {
+      "repository": "/absolute/path/to/an/authorized/project",
+      "base_ref": "origin/main",
+      "fetch_remote": "origin",
+      "fetch_ref": "refs/heads/main:refs/remotes/origin/main",
+      "forbidden_paths": [
+        ".git",
+        ".git/**",
+        ".github/workflows/**",
+        ".env",
+        ".env.*",
+        "**/.env",
+        "**/.env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/.ssh/**"
+      ],
+      "checks": {}
+    }
+  },
+  "executor": {
+    "kind": "qoder",
+    "binary": "~/.local/bin/qodercli",
+    "config_dir": "~/.config/qoder-local-agent",
+    "read_allowlist": [
+      "/System",
+      "/usr",
+      "/Library",
+      "/private/etc",
+      "/dev",
+      "/opt/homebrew",
+      "/Applications"
+    ]
+  }
+}

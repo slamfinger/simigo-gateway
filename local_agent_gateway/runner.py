@@ -1,0 +1,476 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import tarfile
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .model import GatewayConfig, ProjectConfig, Task, forbidden_path, normalize_repo_path
+
+
+MAX_UNTRACKED_BYTES = 50 * 1024 * 1024
+MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024
+SYSTEM_READ_PATHS = (
+    "/System", "/usr", "/bin", "/sbin", "/Library", "/private/etc", "/private/var/db/timezone",
+    "/dev", "/opt/homebrew", "/Applications",
+)
+
+
+class ExecutorError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int
+    timed_out: bool = False
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _git(repository: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(
+        ["git", "-C", str(repository), *args], capture_output=True, timeout=120,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ExecutorError(f"git {' '.join(args[:2])} failed: {detail}")
+    return result
+
+
+def _sbpl(path: Path) -> str:
+    value = str(path)
+    if any(character in value for character in ("\n", "\r", "\x00")):
+        raise ExecutorError("sandbox path contains an invalid control character")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
+                          read_allowlist: tuple[Path, ...], *, allow_network: bool) -> None:
+    if platform.system() != "Darwin":
+        raise ExecutorError("the gateway requires macOS sandbox-exec")
+    worktree = worktree.resolve()
+    runtime_dir = runtime_dir.resolve()
+    read_paths = {Path(value).resolve() for value in SYSTEM_READ_PATHS}
+    read_paths.update(Path(value).resolve() for value in read_allowlist)
+    read_paths.update({worktree, runtime_dir})
+    write_paths = {worktree, runtime_dir}
+    lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)",
+             "(allow mach-lookup)", "(allow file-read-metadata)",
+             '(allow file-read-data (literal "/"))']
+    if allow_network:
+        lines.append("(allow network*)")
+    lines.append("(allow file-read*")
+    lines.extend(f"  (subpath {_sbpl(value)})" for value in sorted(read_paths, key=str))
+    lines.append(")")
+    lines.append("(allow file-map-executable")
+    lines.extend(f"  (subpath {_sbpl(value)})" for value in sorted(read_paths, key=str))
+    lines.append(")")
+    lines.append("(allow file-write*")
+    lines.extend(f"  (subpath {_sbpl(value)})" for value in sorted(write_paths, key=str))
+    lines.append(")")
+    lines.append(f"(deny file-write* (literal {_sbpl(worktree / '.git')}))")
+    lines.append(f"(deny file-write* (subpath {_sbpl(worktree / '.git')}))")
+    lines.append('(allow file-write* (literal "/dev/null"))')
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _safe_copy(source: Path, destination: Path) -> None:
+    source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(source_fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ExecutorError(f"refusing to copy a non-regular evidence file: {source.name}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination_fd = os.open(
+            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            with os.fdopen(source_fd, "rb", closefd=False) as input_handle:
+                with os.fdopen(destination_fd, "wb", closefd=False) as output_handle:
+                    shutil.copyfileobj(input_handle, output_handle)
+        finally:
+            os.close(destination_fd)
+    finally:
+        os.close(source_fd)
+
+
+def _clean_environment(runtime_dir: Path, kind: str) -> dict[str, str]:
+    home = runtime_dir / f"{kind}-home"
+    temp = runtime_dir / f"{kind}-tmp"
+    cache = runtime_dir / f"{kind}-cache"
+    home.mkdir(exist_ok=True)
+    temp.mkdir(exist_ok=True)
+    cache.mkdir(exist_ok=True)
+    environment = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "TMPDIR": str(temp),
+        "XDG_CACHE_HOME": str(cache),
+        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "en_US.UTF-8"),
+        "TERM": os.environ.get("TERM", "dumb"),
+        "NO_COLOR": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if os.environ.get("TZ"):
+        environment["TZ"] = os.environ["TZ"]
+    return environment
+
+
+class QoderExecutor:
+    def __init__(self, config: GatewayConfig) -> None:
+        self.config = config
+
+    def preflight(self) -> None:
+        executable = self.config.executor.binary
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ExecutorError(f"Qoder CLI is not executable: {executable}")
+        version = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=30)
+        if version.returncode != 0:
+            raise ExecutorError(version.stderr.strip() or "Qoder CLI version check failed")
+        status = subprocess.run(
+            [str(executable), "--config-dir", str(self.config.executor.config_dir), "status"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if status.returncode != 0 or "not logged in" in status.stdout.lower():
+            raise ExecutorError(
+                f"Qoder CLI is not logged in; run {executable} --config-dir "
+                f"{self.config.executor.config_dir} login"
+            )
+
+    def run(self, task: Task, worktree: Path, runtime_dir: Path,
+            profile: Path) -> CommandResult:
+        output_path = runtime_dir / "executor-output.jsonl"
+        error_path = runtime_dir / "executor-stderr.log"
+        binary = self.config.executor.binary.resolve()
+        read_allowlist = self.config.executor.read_allowlist + (
+            binary.parent, self.config.executor.binary.parent, self.config.executor.config_dir,
+        )
+        write_sandbox_profile(
+            profile, worktree, runtime_dir, read_allowlist, allow_network=True
+        )
+        instructions = (
+            "Work only in the supplied Git worktree. Read, Grep, Glob, Edit, and Write are available; "
+            "Bash, subagents, web tools, and MCP are intentionally unavailable. Do not commit, push, "
+            "merge, open a pull request, migrate a database, access credentials, or modify .git. "
+            "Implement only the requested task and leave a concise summary of changed files."
+        )
+        command = [
+            "/usr/bin/sandbox-exec", "-f", str(profile), str(self.config.executor.binary),
+            "-p", "--output-format", "stream-json", "--cwd", str(worktree),
+            "--config-dir", str(self.config.executor.config_dir),
+            "--permission-mode", "accept_edits", "--tools", "Read,Grep,Glob,Edit,Write",
+            "--disallowed-tools", "Bash,Agent,WebFetch,WebSearch,mcp__*",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user",
+            "--no-session-persistence", "--max-turns", str(task.max_turns),
+            "--max-model-request-retries", "1", "--append-system-prompt", instructions,
+            "--", task.prompt,
+        ]
+        (profile.parent / "executor-command.json").write_text(
+            json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        environment = _clean_environment(runtime_dir, "executor")
+        environment["QODER_CONFIG_DIR"] = str(self.config.executor.config_dir)
+        with output_path.open("wb") as output, error_path.open("wb") as error:
+            try:
+                completed = subprocess.run(
+                    command, stdout=output, stderr=error, timeout=self.config.task_timeout_seconds,
+                    env=environment, cwd=worktree,
+                )
+                if completed.returncode != 0 and error_path.stat().st_size == 0:
+                    error.write(f"Qoder exited with code {completed.returncode} without stderr\n".encode())
+                return CommandResult(completed.returncode)
+            except subprocess.TimeoutExpired:
+                error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
+                return CommandResult(124, timed_out=True)
+
+
+CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
+
+
+class Runner:
+    def __init__(self, config: GatewayConfig, *, executor: Any | None = None,
+                 check_runner: CheckRunner | None = None) -> None:
+        self.config = config
+        self.executor = executor or QoderExecutor(config)
+        self.check_runner = check_runner or self._run_check
+
+    def _run_check(self, project: ProjectConfig, name: str, argv: tuple[str, ...],
+                   worktree: Path, runtime_dir: Path, profile: Path,
+                   timeout: int) -> CommandResult:
+        executable = shutil.which(argv[0])
+        command = list(argv)
+        if executable and executable.startswith("/usr/bin/"):
+            resolved = subprocess.run(
+                ["/usr/bin/xcrun", "--find", argv[0]], capture_output=True, text=True, timeout=30,
+            )
+            if resolved.returncode != 0:
+                raise ExecutorError(f"cannot resolve check executable {argv[0]}: {resolved.stderr.strip()}")
+            command[0] = resolved.stdout.strip()
+        read_allowlist = self.config.executor.read_allowlist
+        environment = _clean_environment(runtime_dir, f"check-{name}")
+        write_sandbox_profile(
+            profile, worktree, runtime_dir, read_allowlist, allow_network=False,
+        )
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        log_path = runtime_dir / "checks" / f"{name}.log"
+        with log_path.open("wb") as log:
+            try:
+                completed = subprocess.run(
+                    ["/usr/bin/sandbox-exec", "-f", str(profile), *command], cwd=worktree,
+                    stdout=log, stderr=subprocess.STDOUT, env=environment, timeout=timeout,
+                )
+                if completed.returncode != 0 and log_path.stat().st_size == 0:
+                    log.write(f"command exited with code {completed.returncode} without output\n".encode())
+                return CommandResult(completed.returncode)
+            except subprocess.TimeoutExpired:
+                log.write(f"\nGateway timeout after {timeout} seconds.\n".encode())
+                return CommandResult(124, timed_out=True)
+
+    def _copy_runtime_evidence(self, runtime_dir: Path, evidence_dir: Path) -> None:
+        names = ("executor-output.jsonl", "executor-stderr.log")
+        for name in names:
+            source = runtime_dir / name
+            if source.exists() or source.is_symlink():
+                _safe_copy(source, evidence_dir / name)
+        checks = runtime_dir / "checks"
+        if checks.is_dir() and not checks.is_symlink():
+            for source in sorted(checks.iterdir()):
+                destination = evidence_dir / "checks" / source.name
+                if (source.name.endswith(".log") and (source.exists() or source.is_symlink())
+                        and not destination.exists() and not destination.is_symlink()):
+                    _safe_copy(source, destination)
+
+    def _collect(self, worktree: Path, evidence_dir: Path,
+                 patterns: tuple[str, ...]) -> tuple[list[str], list[str], list[str]]:
+        status = _git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        (evidence_dir / "git-status.bin").write_bytes(status.stdout)
+        diff = _git(worktree, "diff", "--binary", "--full-index", "--no-ext-diff",
+                    "--no-textconv", "HEAD", "--")
+        (evidence_dir / "changes.patch").write_bytes(diff.stdout)
+        names = _git(worktree, "diff", "--name-only", "-z", "HEAD", "--").stdout
+        changed = {os.fsdecode(item) for item in names.split(b"\0") if item}
+        untracked_raw = _git(
+            worktree, "ls-files", "--others", "--exclude-standard", "-z"
+        ).stdout
+        untracked = [os.fsdecode(item) for item in untracked_raw.split(b"\0") if item]
+        changed.update(untracked)
+        violations: list[str] = []
+        for relative in sorted(changed):
+            try:
+                normalized = normalize_repo_path(relative)
+            except ValueError as error:
+                violations.append(f"{relative!r}: {error}")
+                continue
+            if forbidden_path(normalized, patterns):
+                violations.append(f"forbidden path: {normalized}")
+                continue
+            candidate = worktree / normalized
+            if not _within(candidate.resolve(strict=False), worktree.resolve()):
+                violations.append(f"path resolves outside the worktree: {normalized}")
+        omissions: list[str] = []
+        total = 0
+        for relative in untracked:
+            source = worktree / relative
+            try:
+                metadata = source.lstat()
+            except OSError as error:
+                omissions.append(f"{relative}: {error}")
+                continue
+            if source.is_symlink():
+                with (evidence_dir / "untracked-symlinks.txt").open("a", encoding="utf-8") as links:
+                    links.write(f"{relative} -> {os.readlink(source)}\n")
+                continue
+            if not source.is_file():
+                omissions.append(f"{relative}: not a regular file")
+                continue
+            if metadata.st_size > MAX_UNTRACKED_FILE_BYTES or total + metadata.st_size > MAX_UNTRACKED_BYTES:
+                omissions.append(f"{relative}: untracked evidence size limit")
+                continue
+            destination = evidence_dir / "untracked" / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            total += metadata.st_size
+        (evidence_dir / "untracked-omissions.txt").write_text(
+            "\n".join(omissions) + ("\n" if omissions else ""), encoding="utf-8"
+        )
+        return sorted(changed), violations, omissions
+
+    def _archive(self, evidence_dir: Path, evidence_root: Path, run_id: str) -> tuple[Path, str]:
+        evidence_root.mkdir(parents=True, exist_ok=True)
+        archive = evidence_root / f"{run_id}.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(evidence_dir, arcname=run_id)
+        return archive, _sha256(archive)
+
+    def run(self, task: Task) -> dict[str, Any]:
+        project = self.config.projects[task.project]
+        self.config.evidence_root.mkdir(parents=True, exist_ok=True)
+        self.config.worktree_root.mkdir(parents=True, exist_ok=True)
+        run_id = f"{task.task_id}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        evidence_dir = self.config.evidence_root / run_id
+        runtime_dir = self.config.evidence_root / f"{run_id}.runtime"
+        evidence_dir.mkdir(mode=0o700)
+        runtime_dir.mkdir(mode=0o700)
+        (evidence_dir / "checks").mkdir()
+        (runtime_dir / "checks").mkdir()
+        worktree = self.config.worktree_root / task.task_id
+        result: dict[str, Any] = {
+            "task_id": task.task_id,
+            "project": task.project,
+            "mode": task.mode,
+            "status": "failed",
+            "worktree_path": str(worktree),
+            "evidence_dir": str(evidence_dir),
+            "runtime_dir": str(runtime_dir),
+            "changed_paths": [],
+            "checks": [],
+            "started_at": _timestamp(),
+        }
+        try:
+            self.executor.preflight()
+            repository = project.repository
+            top_level = _git(repository, "rev-parse", "--show-toplevel").stdout.decode().strip()
+            if Path(top_level).resolve() != repository.resolve():
+                raise ExecutorError("project repository must be a Git worktree root")
+            if project.fetch_remote and project.fetch_ref:
+                ref_parts = project.fetch_ref.split(":")
+                if (project.fetch_remote.startswith("-") or len(ref_parts) != 2
+                        or any(not part.startswith("refs/") or ".." in part for part in ref_parts)):
+                    raise ExecutorError("fetch_remote and fetch_ref must name a safe Git refspec")
+                _git(repository, "fetch", "--no-tags", project.fetch_remote, project.fetch_ref)
+            base = _git(
+                repository, "rev-parse", "--verify", "--end-of-options",
+                f"{project.base_ref}^{{commit}}",
+            ).stdout.decode().strip()
+            result["base_commit"] = base
+            if worktree.exists():
+                raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")
+            _git(repository, "worktree", "add", "--detach", str(worktree), base)
+            profile = evidence_dir / "executor.sb"
+            executor_result = self.executor.run(task, worktree, runtime_dir, profile)
+            result["executor_exit_code"] = executor_result.exit_code
+            changed, violations, omissions = self._collect(worktree, evidence_dir, project.forbidden_paths)
+            result["changed_paths"] = changed
+            result["untracked_omissions"] = omissions
+            result["policy_violations"] = violations
+            policy_ok = not violations and not (task.mode == "analyze" and changed)
+            if task.mode == "analyze" and changed and not violations:
+                violations.append("analyze mode produced repository changes")
+                result["policy_violations"] = violations
+            check_results: list[dict[str, Any]] = []
+            requested = ["diff-check", *[name for name in task.checks if name != "diff-check"]]
+            for name in requested:
+                evidence_log = evidence_dir / "checks" / f"{name}.log"
+                if name == "diff-check":
+                    exit_code = 0 if policy_ok else 1
+                    evidence_log.write_text(
+                        "\n".join(violations) if violations else "diff policy passed\n", encoding="utf-8"
+                    )
+                elif not policy_ok:
+                    exit_code = 125
+                    evidence_log.write_text("not run because diff policy failed\n", encoding="utf-8")
+                else:
+                    check_profile = evidence_dir / "checks" / f"{name}.sb"
+                    completed = self.check_runner(
+                        project, name, project.checks[name], worktree, runtime_dir,
+                        check_profile, self.config.check_timeout_seconds,
+                    )
+                    exit_code = completed.exit_code
+                    runtime_log = runtime_dir / "checks" / f"{name}.log"
+                    if runtime_log.exists() or runtime_log.is_symlink():
+                        _safe_copy(runtime_log, evidence_log)
+                    else:
+                        evidence_log.write_text("check produced no log\n", encoding="utf-8")
+                check_results.append({
+                    "name": name, "exit_code": exit_code,
+                    "status": "passed" if exit_code == 0 else "failed", "log_path": str(evidence_log),
+                })
+            result["checks"] = check_results
+            changed, final_violations, omissions = self._collect(
+                worktree, evidence_dir, project.forbidden_paths
+            )
+            result["changed_paths"] = changed
+            result["untracked_omissions"] = omissions
+            if final_violations:
+                result["policy_violations"] = sorted(set(result["policy_violations"] + final_violations))
+            if task.mode == "analyze" and changed:
+                result["policy_violations"] = sorted(set(
+                    result["policy_violations"] + ["analyze mode produced repository changes"]
+                ))
+            for check in check_results:
+                if check["name"] == "diff-check" and result["policy_violations"]:
+                    check["exit_code"] = 1
+                    check["status"] = "failed"
+                    Path(check["log_path"]).write_text(
+                        "\n".join(result["policy_violations"]) + "\n", encoding="utf-8"
+                    )
+            all_checks_passed = all(check["exit_code"] == 0 for check in check_results)
+            if result["policy_violations"]:
+                result["status"] = "blocked"
+                result["error"] = "; ".join(result["policy_violations"])
+            elif executor_result.exit_code != 0:
+                result["status"] = "failed"
+                result["error"] = f"Qoder exited with code {executor_result.exit_code}"
+            elif not all_checks_passed:
+                result["status"] = "failed"
+                result["error"] = "one or more checks failed"
+            else:
+                result["status"] = "succeeded"
+        except Exception as error:
+            result["status"] = "failed"
+            result["error"] = f"{type(error).__name__}: {error}"
+        try:
+            self._copy_runtime_evidence(runtime_dir, evidence_dir)
+        except Exception as error:
+            result["status"] = "failed"
+            result["error"] = f"{result.get('error') or ''}; evidence copy failed: {error}".strip("; ")
+        result["finished_at"] = _timestamp()
+        (evidence_dir / "task.json").write_text(
+            json.dumps({
+                "task_id": task.task_id, "project": task.project, "mode": task.mode,
+                "acceptance": task.acceptance, "checks": task.checks, "max_turns": task.max_turns,
+                "prompt": task.prompt,
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        result["archive_path"] = str(self.config.evidence_root / f"{run_id}.tar.gz")
+        (evidence_dir / "manifest.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        archive, archive_hash = self._archive(evidence_dir, self.config.evidence_root, run_id)
+        result["archive_sha256"] = archive_hash
+        archive.with_name(archive.name + ".sha256").write_text(
+            f"{archive_hash}  {archive.name}\n", encoding="utf-8"
+        )
+        return result
