@@ -150,6 +150,8 @@ class Service:
             else:
                 result = self.runner.run(task)
             if retrieval is not None:
+                # Successful retrieval must hand the enriched task to the local executor.
+                result = self.runner.run(task)
                 result["information_space"] = {
                     "query": retrieval.query,
                     "demand_id": retrieval.demand_id,
