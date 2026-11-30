@@ -299,6 +299,8 @@ class CodexExecutor:
             raise ExecutorError("Codex auth.json must be a regular, non-symlink file")
         if metadata.st_mode & 0o077:
             raise ExecutorError("Codex auth.json permissions are too broad; run chmod 600 on the file")
+        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+            raise ExecutorError("Codex auth.json must be owned by the gateway user")
         return auth_file
 
     @staticmethod
@@ -349,6 +351,7 @@ class CodexExecutor:
             'cli_auth_credentials_store = "file"\n'
             'approval_policy = "never"\n'
             'default_permissions = "gateway-workspace"\n'
+            "mcp_servers = {}\n"
             "\n"
             "[shell_environment_policy]\n"
             "ignore_default_excludes = false\n"
