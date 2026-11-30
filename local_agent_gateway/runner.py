@@ -14,11 +14,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .model import GatewayConfig, ProjectConfig, Task, forbidden_path, normalize_repo_path
+from .model import GatewayConfig, MANDATORY_FORBIDDEN, ProjectConfig, Task, forbidden_path, normalize_repo_path
 
 
 MAX_UNTRACKED_BYTES = 50 * 1024 * 1024
 MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024
+SENSITIVE_READ_PATTERNS = (
+    ".env", ".env.*", "**/.env", "**/.env.*",
+    "*.pem", "**/*.pem", "*.key", "**/*.key",
+    ".ssh", "**/.ssh", "**/.ssh/**",
+)
 SYSTEM_READ_PATHS = (
     "/System", "/usr", "/bin", "/sbin", "/Library", "/private/etc", "/private/var/db/timezone",
     "/dev", "/opt/homebrew", "/Applications",
@@ -57,6 +62,22 @@ def _sbpl(path: Path) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _sensitive_worktree_paths(worktree: Path) -> list[Path]:
+    sensitive: list[Path] = []
+    for root, directories, filenames in os.walk(worktree, followlinks=False):
+        for name in list(directories) + filenames:
+            candidate = Path(root) / name
+            relative = candidate.relative_to(worktree).as_posix()
+            try:
+                if forbidden_path(relative, SENSITIVE_READ_PATTERNS):
+                    sensitive.append(candidate)
+                    if name in directories:
+                        directories.remove(name)
+            except ValueError:
+                continue
+    return sensitive
+
+
 def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
                           read_allowlist: tuple[Path, ...], *, allow_network: bool) -> None:
     if platform.system() != "Darwin":
@@ -75,6 +96,14 @@ def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
     lines.append("(allow file-read*")
     lines.extend(f"  (subpath {_sbpl(value)})" for value in sorted(read_paths, key=str))
     lines.append(")")
+    # Explicit denies override the broad worktree read grant for credential files.
+    for sensitive_path in _sensitive_worktree_paths(worktree):
+        try:
+            is_directory = stat.S_ISDIR(sensitive_path.lstat().st_mode)
+        except OSError:
+            continue
+        operation = "subpath" if is_directory else "literal"
+        lines.append(f"(deny file-read* ({operation} {_sbpl(sensitive_path)}))")
     lines.append("(allow file-map-executable")
     lines.extend(f"  (subpath {_sbpl(value)})" for value in sorted(read_paths, key=str))
     lines.append(")")
