@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,7 +20,7 @@ from local_agent_gateway.model import (
     normalize_repo_path,
     parse_task,
 )
-from local_agent_gateway.runner import CommandResult, Runner, write_sandbox_profile
+from local_agent_gateway.runner import CodexExecutor, CommandResult, Runner, write_sandbox_profile
 from local_agent_gateway.service import Service
 from local_agent_gateway.store import Store, TaskConflict
 
@@ -72,6 +74,10 @@ class FakeGitHub:
         self.issues = list(issues)
         self.comments: list[tuple[int, str]] = []
         self.markers: set[str] = set()
+        self.body_editors: dict[int, str] = {}
+
+    def last_body_editor(self, issue_number, fallback_author):
+        return self.body_editors.get(issue_number, fallback_author)
 
     def open_tasks(self, label):
         return self.issues
@@ -200,6 +206,8 @@ class StoreTests(GatewayTestCase):
         self.assertFalse(store.claim(1, "task", "hash", "simigo", "analyze"))
         with self.assertRaises(TaskConflict):
             store.claim(1, "task", "changed", "simigo", "analyze")
+        with self.assertRaises(TaskConflict):
+            store.claim(2, "task", "hash", "simigo", "analyze")
 
     def test_rejection_is_reported_once_per_body(self) -> None:
         store = Store(self.root / "store")
@@ -256,6 +264,53 @@ class RunnerTests(GatewayTestCase):
         result, _ = self.run_task(self.task(mode="implement"), behavior)
         self.assertEqual("blocked", result["status"])
         self.assertTrue(any("outside the worktree" in item for item in result["policy_violations"]))
+
+    def test_codex_executor_uses_ephemeral_workspace_sandbox_and_filters_api_key(self) -> None:
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        codex_binary = self.root / "codex"
+        codex_binary.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+        codex_binary.chmod(0o700)
+        raw["executor"]["kind"] = "codex"
+        raw["executor"]["binary"] = str(codex_binary)
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        config = load_config(self.config_path)
+        executor = CodexExecutor(config)
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        profile = self.root / "evidence" / "executor.sb"
+        profile.parent.mkdir()
+        completed = subprocess.CompletedProcess([str(codex_binary), "--version"], 0, "codex 1\\n", "")
+        with patch.dict(os.environ, {"CODEX_API_KEY": "test-secret-key"}, clear=False):
+            with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
+                with patch("local_agent_gateway.runner.subprocess.run", return_value=completed) as run:
+                    executor.preflight()
+                    result = executor.run(self.task(), worktree, runtime, profile)
+        self.assertEqual(0, result.exit_code)
+        command = run.call_args.args[0]
+        self.assertIn("exec", command)
+        self.assertIn("--json", command)
+        self.assertIn("--sandbox", command)
+        self.assertIn("workspace-write", command)
+        self.assertIn("--ephemeral", command)
+        self.assertEqual("-", command[-1])
+        self.assertEqual("test-secret-key", run.call_args.kwargs["env"]["CODEX_API_KEY"])
+        codex_config = (runtime / "codex-home" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('"CODEX_API_KEY"', codex_config)
+        self.assertIn("ignore_default_excludes = false", codex_config)
+        self.assertIn("Acceptance criteria:", run.call_args.kwargs["input"])
+        self.assertIn("Task is complete", run.call_args.kwargs["input"])
+
+    def test_codex_executor_requires_api_key(self) -> None:
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["executor"]["kind"] = "codex"
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        config = load_config(self.config_path)
+        executor = CodexExecutor(config)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "CODEX_API_KEY is required"):
+                executor._api_key()
 
     def test_check_failure_fails_run(self) -> None:
         self.write_config(checks={"unit": ["python3", "-c", "raise SystemExit(1)"]})
@@ -323,6 +378,17 @@ class RunnerTests(GatewayTestCase):
 class ServiceTests(GatewayTestCase):
     def test_untrusted_author_never_runs(self) -> None:
         github = FakeGitHub([Issue(1, "task", TASK_BODY, "attacker", frozenset({"agent-task"}), "url")])
+        runner = Runner(self.config, executor=FakeExecutor(), check_runner=lambda *args: CommandResult(0))
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("skipped", service.process_issue(github.issues[0]))
+        self.assertEqual(0, runner.executor.calls)
+        self.assertEqual([], github.comments)
+
+    def test_untrusted_last_body_editor_never_runs(self) -> None:
+        github = FakeGitHub([Issue(5, "task", TASK_BODY, "trusted-user", frozenset({"agent-task"}), "url")])
+        github.body_editors[5] = "attacker"
         runner = Runner(self.config, executor=FakeExecutor(), check_runner=lambda *args: CommandResult(0))
         store = Store(self.root / "service-state")
         self.addCleanup(store.close)
