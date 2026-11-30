@@ -300,7 +300,7 @@ class RunnerTests(GatewayTestCase):
         source_home = self.root / "personal-codex-home"
         source_home.mkdir(mode=0o700)
         source_auth = source_home / "auth.json"
-        source_auth.write_text('{"session":"personal-chatgpt-login"}\\n', encoding="utf-8")
+        source_auth.write_text('{"session":"personal-chatgpt-login"}\n', encoding="utf-8")
         source_auth.chmod(0o600)
 
         worktree = self.root / "worktree"
@@ -314,7 +314,7 @@ class RunnerTests(GatewayTestCase):
         def fake_run(command, **kwargs):
             calls.append((command, kwargs))
             if command[-2:] == ["login", "status"]:
-                return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\\n", "")
+                return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\n", "")
             if command[0] == "/usr/bin/sandbox-exec":
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
@@ -329,7 +329,7 @@ class RunnerTests(GatewayTestCase):
         permanent_home = config.state_dir / "codex-home"
         permanent_auth = permanent_home / "auth.json"
         self.assertTrue(permanent_auth.is_file())
-        self.assertEqual('{"session":"personal-chatgpt-login"}\\n', permanent_auth.read_text(encoding="utf-8"))
+        self.assertEqual('{"session":"personal-chatgpt-login"}\n', permanent_auth.read_text(encoding="utf-8"))
         self.assertFalse((runtime / "codex-home").exists())
         self.assertEqual(0o700, permanent_home.stat().st_mode & 0o777)
         self.assertEqual(0o600, permanent_auth.stat().st_mode & 0o777)
@@ -356,7 +356,7 @@ class RunnerTests(GatewayTestCase):
         self.assertIn(str(permanent_home), outer_profile)
 
         # A second task uses the same permanent auth file rather than creating a new one.
-        permanent_auth.write_text('{"session":"refreshed-by-codex"}\\n', encoding="utf-8")
+        permanent_auth.write_text('{"session":"refreshed-by-codex"}\n', encoding="utf-8")
         runtime2 = self.root / "runtime-2"
         runtime2.mkdir()
         profile2 = self.root / "evidence-2" / "executor.sb"
@@ -366,7 +366,7 @@ class RunnerTests(GatewayTestCase):
                 with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
                     result2 = executor.run(self.task(task_id="second-task"), worktree, runtime2, profile2)
         self.assertEqual(0, result2.exit_code)
-        self.assertEqual('{"session":"refreshed-by-codex"}\\n', permanent_auth.read_text(encoding="utf-8"))
+        self.assertEqual('{"session":"refreshed-by-codex"}\n', permanent_auth.read_text(encoding="utf-8"))
 
     def test_codex_executor_requires_personal_chatgpt_login_once(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
