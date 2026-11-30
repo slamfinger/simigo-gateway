@@ -405,17 +405,23 @@ class CodexExecutor:
                 pass
 
     def _login_status(self, executable: Path, codex_home: Path) -> None:
-        environment = _clean_environment(codex_home.parent, "codex-login-probe")
-        environment["CODEX_HOME"] = str(codex_home)
-        status = subprocess.run(
-            [str(executable), "login", "status"],
-            capture_output=True, text=True, timeout=30, env=environment,
-        )
-        if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
-            raise ExecutorError(
-                "Codex must be logged in with the personal ChatGPT account; "
-                "API-key-only or unavailable authentication is not accepted by this gateway"
+        self.config.state_dir.mkdir(parents=True, exist_ok=True)
+        scratch = self.config.state_dir / f".codex-login-probe-{uuid.uuid4().hex}"
+        scratch.mkdir(mode=0o700)
+        try:
+            environment = _clean_environment(scratch, "probe")
+            environment["CODEX_HOME"] = str(codex_home)
+            status = subprocess.run(
+                [str(executable), "login", "status"],
+                capture_output=True, text=True, timeout=30, env=environment,
             )
+            if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
+                raise ExecutorError(
+                    "Codex must be logged in with the personal ChatGPT account; "
+                    "API-key-only or unavailable authentication is not accepted by this gateway"
+                )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     def preflight(self) -> None:
         executable = self.config.executor.binary
@@ -433,50 +439,66 @@ class CodexExecutor:
         output_path = runtime_dir / "executor-output.jsonl"
         error_path = runtime_dir / "executor-stderr.log"
         binary = self.config.executor.binary.resolve()
-        codex_home, source_auth, original_sha = self._prepare_codex_home(runtime_dir)
-        self._login_status(binary, codex_home)
-
-        read_allowlist = self.config.executor.read_allowlist + (binary.parent, codex_home)
-        write_sandbox_profile(
-            profile, worktree, runtime_dir, read_allowlist, allow_network=True,
-            write_allowlist=(codex_home,),
-        )
-        command = [
-            "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
-            "--json", "--cd", str(worktree), "--ephemeral", "--strict-config",
-            "--ask-for-approval", "never", "-",
-        ]
-        (profile.parent / "executor-command.json").write_text(
-            json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        environment = _clean_environment(runtime_dir, "codex")
-        environment["CODEX_HOME"] = str(codex_home)
-        prompt = _task_prompt(
-            task,
-            "Work only in the supplied Git worktree. Make changes only inside that worktree. "
-            "Do not access credentials or unrelated user data. Do not commit, push, merge, open a pull "
-            "request, migrate a database, or modify .git. Follow the acceptance criteria and summarize "
-            "the changed files and checks.",
-        )
+        codex_home: Path | None = None
+        source_auth: Path | None = None
+        original_sha: str | None = None
         result = CommandResult(1)
         with output_path.open("wb") as output, error_path.open("wb") as error:
             try:
+                codex_home, source_auth, original_sha = self._prepare_codex_home(runtime_dir)
+                config_snapshot = (codex_home / "config.toml").read_bytes()
+                self._write_private_file(
+                    profile.parent / "codex-permissions.toml", config_snapshot, exclusive=True
+                )
+                self._login_status(binary, codex_home)
+                read_allowlist = self.config.executor.read_allowlist + (binary.parent, codex_home)
+                write_sandbox_profile(
+                    profile, worktree, runtime_dir, read_allowlist, allow_network=True,
+                    write_allowlist=(codex_home,),
+                )
+                command = [
+                    "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
+                    "--json", "--cd", str(worktree), "--ephemeral", "--strict-config",
+                    "--ask-for-approval", "never", "-",
+                ]
+                (profile.parent / "executor-command.json").write_text(
+                    json.dumps(command, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8"
+                )
+                environment = _clean_environment(runtime_dir, "codex")
+                environment["CODEX_HOME"] = str(codex_home)
+                prompt = _task_prompt(
+                    task,
+                    "Work only in the supplied Git worktree. Make changes only inside that worktree. "
+                    "Do not access credentials or unrelated user data. Do not commit, push, merge, open a pull "
+                    "request, migrate a database, or modify .git. Follow the acceptance criteria and summarize "
+                    "the changed files and checks.",
+                )
                 completed = subprocess.run(
                     command, input=prompt, text=True, stdout=output, stderr=error,
                     timeout=self.config.task_timeout_seconds, env=environment, cwd=worktree,
                 )
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
-                    error.write(f"Codex exited with code {completed.returncode} without stderr\n".encode())
+                    error.write(f"Codex exited with code {completed.returncode} without stderr\\n".encode())
                 result = CommandResult(completed.returncode)
             except subprocess.TimeoutExpired:
-                error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
+                error.write(f"\\nGateway timeout after {self.config.task_timeout_seconds} seconds.\\n".encode())
                 result = CommandResult(124, timed_out=True)
+            except Exception as error_value:
+                error.write(f"Codex executor setup failed: {type(error_value).__name__}\\n".encode())
+                result = CommandResult(1)
             finally:
-                try:
-                    self._sync_refreshed_auth(source_auth, codex_home / "auth.json", original_sha)
-                except Exception:
-                    error.write(b"\nGateway could not safely persist refreshed personal Codex authentication.\n")
-                    result = CommandResult(1, timed_out=result.timed_out)
+                if codex_home is not None and source_auth is not None and original_sha is not None:
+                    try:
+                        self._sync_refreshed_auth(source_auth, codex_home / "auth.json", original_sha)
+                    except Exception:
+                        error.write(b"\\nGateway could not safely persist refreshed personal Codex authentication.\\n")
+                        result = CommandResult(1, timed_out=result.timed_out)
+                if codex_home is not None:
+                    try:
+                        shutil.rmtree(codex_home)
+                    except Exception:
+                        error.write(b"\\nGateway could not remove the temporary personal Codex credential directory.\\n")
+                        result = CommandResult(1, timed_out=result.timed_out)
         return result
 
 CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
