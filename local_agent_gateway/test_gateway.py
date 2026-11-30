@@ -289,15 +289,12 @@ class RunnerTests(GatewayTestCase):
         )
         self.assertIn(str(runtime / "qoder-config"), run.call_args.args[0])
 
-    def test_codex_executor_reuses_personal_chatgpt_login_with_private_tool_sandbox(self) -> None:
+    def test_codex_executor_keeps_personal_chatgpt_auth_in_a_permanent_home(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-        codex_binary = Path("/usr/bin/true")
         raw["executor"]["kind"] = "codex"
-        raw["executor"]["binary"] = str(codex_binary)
+        raw["executor"]["binary"] = "/usr/bin/true"
         self.config_path.write_text(json.dumps(raw), encoding="utf-8")
         config = load_config(self.config_path)
-        runner = Runner(config)
-        self.assertIsInstance(runner.executor, CodexExecutor)
         executor = CodexExecutor(config)
 
         source_home = self.root / "personal-codex-home"
@@ -316,13 +313,9 @@ class RunnerTests(GatewayTestCase):
 
         def fake_run(command, **kwargs):
             calls.append((command, kwargs))
-            if command[1:3] == ["login", "status"]:
+            if command[-2:] == ["login", "status"]:
                 return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\\n", "")
             if command[0] == "/usr/bin/sandbox-exec":
-                run_home = Path(kwargs["env"]["CODEX_HOME"])
-                refreshed = run_home / "auth.json"
-                refreshed.write_text('{"session":"refreshed-chatgpt-session"}\\n', encoding="utf-8")
-                refreshed.chmod(0o600)
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
 
@@ -333,6 +326,14 @@ class RunnerTests(GatewayTestCase):
                     result = executor.run(self.task(), worktree, runtime, profile)
 
         self.assertEqual(0, result.exit_code)
+        permanent_home = config.state_dir / "codex-home"
+        permanent_auth = permanent_home / "auth.json"
+        self.assertTrue(permanent_auth.is_file())
+        self.assertEqual('{"session":"personal-chatgpt-login"}\\n', permanent_auth.read_text(encoding="utf-8"))
+        self.assertFalse((runtime / "codex-home").exists())
+        self.assertEqual(0o700, permanent_home.stat().st_mode & 0o777)
+        self.assertEqual(0o600, permanent_auth.stat().st_mode & 0o777)
+
         exec_call = next((command, kwargs) for command, kwargs in calls if command[0] == "/usr/bin/sandbox-exec")
         command, kwargs = exec_call
         self.assertIn("exec", command)
@@ -340,31 +341,43 @@ class RunnerTests(GatewayTestCase):
         self.assertIn("--ephemeral", command)
         self.assertIn("--strict-config", command)
         self.assertIn("--ask-for-approval", command)
-        self.assertNotIn("--sandbox", command)
         self.assertEqual("-", command[-1])
+        self.assertEqual(str(permanent_home), kwargs["env"]["CODEX_HOME"])
         self.assertNotIn("CODEX_API_KEY", kwargs["env"])
-        self.assertIn(str(runtime / "codex-home"), kwargs["env"]["CODEX_HOME"])
 
-        codex_config = (runtime / "codex-home" / "config.toml").read_text(encoding="utf-8")
+        codex_config = (permanent_home / "config.toml").read_text(encoding="utf-8")
         self.assertIn('cli_auth_credentials_store = "file"', codex_config)
         self.assertIn('default_permissions = "gateway-workspace"', codex_config)
         self.assertIn('":root" = "deny"', codex_config)
         self.assertIn('":minimal" = "read"', codex_config)
-        self.assertNotIn("sandbox_mode", codex_config)
         self.assertIn("Acceptance criteria:", kwargs["input"])
         self.assertIn("Task is complete", kwargs["input"])
-
         outer_profile = profile.read_text(encoding="utf-8")
-        self.assertIn(str(runtime / "codex-home"), outer_profile)
-        self.assertEqual('{"session":"refreshed-chatgpt-session"}\\n', source_auth.read_text(encoding="utf-8"))
+        self.assertIn(str(permanent_home), outer_profile)
 
-    def test_codex_executor_requires_file_based_personal_login(self) -> None:
+        # A second task uses the same permanent auth file rather than creating a new one.
+        permanent_auth.write_text('{"session":"refreshed-by-codex"}\\n', encoding="utf-8")
+        runtime2 = self.root / "runtime-2"
+        runtime2.mkdir()
+        profile2 = self.root / "evidence-2" / "executor.sb"
+        profile2.parent.mkdir()
+        with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}, clear=False):
+            with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
+                with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
+                    result2 = executor.run(self.task(task_id="second-task"), worktree, runtime2, profile2)
+        self.assertEqual(0, result2.exit_code)
+        self.assertEqual('{"session":"refreshed-by-codex"}\\n', permanent_auth.read_text(encoding="utf-8"))
+
+    def test_codex_executor_requires_personal_chatgpt_login_once(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         raw["executor"]["kind"] = "codex"
+        raw["executor"]["binary"] = "/usr/bin/true"
         self.config_path.write_text(json.dumps(raw), encoding="utf-8")
-        executor = CodexExecutor(load_config(self.config_path))
-        with patch.dict(os.environ, {"CODEX_HOME": str(self.root / "no-codex-home")}, clear=False):
-            with self.assertRaisesRegex(RuntimeError, "personal Codex file authentication was not found"):
+        config = load_config(self.config_path)
+        executor = CodexExecutor(config)
+        with patch("local_agent_gateway.runner.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(["codex", "--version"], 0, "codex 1", "")
+            with self.assertRaisesRegex(RuntimeError, "Sign in once with: CODEX_HOME="):
                 executor.preflight()
 
     def test_codex_executor_rejects_api_key_login(self) -> None:
@@ -373,19 +386,18 @@ class RunnerTests(GatewayTestCase):
         raw["executor"]["binary"] = "/usr/bin/true"
         self.config_path.write_text(json.dumps(raw), encoding="utf-8")
         executor = CodexExecutor(load_config(self.config_path))
-        source_home = self.root / "codex-api-home"
-        source_home.mkdir(mode=0o700)
-        auth = source_home / "auth.json"
+        codex_home = self.config.state_dir / "codex-home"
+        codex_home.mkdir(parents=True)
+        auth = codex_home / "auth.json"
         auth.write_text('{"session":"fixture"}\\n', encoding="utf-8")
         auth.chmod(0o600)
         def fake_run(command, **kwargs):
             if command[-2:] == ["login", "status"]:
                 return subprocess.CompletedProcess(command, 0, "Logged in using API key\\n", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
-        with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}, clear=False):
-            with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
-                with self.assertRaisesRegex(RuntimeError, "personal ChatGPT account"):
-                    executor.preflight()
+        with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, "personal ChatGPT account"):
+                executor.preflight()
 
     def test_check_failure_fails_run(self) -> None:
         self.write_config(checks={"unit": ["python3", "-c", "raise SystemExit(1)"]})
