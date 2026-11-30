@@ -821,6 +821,29 @@ class RunnerTests(GatewayTestCase):
         self.assertIn(f'(subpath "{scratch}")', text)
         self.assertNotIn("(subpath \"/\")", text)
 
+    def test_redispatch_reuses_a_clean_worktree_left_by_a_killed_attempt(self) -> None:
+        worktree = self.config.worktree_root / "test-task"
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        self.repo.run("worktree", "add", "--detach", str(worktree), "HEAD")
+
+        result, _ = self.run_task(self.task(mode="analyze"))
+
+        self.assertEqual("succeeded", result["status"], result.get("error"))
+        self.assertTrue((worktree / ".git").is_file())
+
+    def test_redispatch_refuses_to_discard_a_worktree_with_uncommitted_changes(self) -> None:
+        worktree = self.config.worktree_root / "test-task"
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        self.repo.run("worktree", "add", "--detach", str(worktree), "HEAD")
+        unfinished = worktree / "unfinished.txt"
+        unfinished.write_text("wip\n", encoding="utf-8")
+
+        result, _ = self.run_task(self.task(mode="analyze"))
+
+        self.assertEqual("failed", result["status"])
+        self.assertIn("uncommitted changes", result["error"])
+        self.assertTrue(unfinished.exists(), "a dirty worktree must survive the refusal")
+
     def test_codex_continuation_reuses_only_registered_worktree_from_same_repository(self) -> None:
         self.write_config(executor_kind="codex")
         worktree = self.config.worktree_root / "parent-task"
