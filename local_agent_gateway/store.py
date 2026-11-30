@@ -110,9 +110,16 @@ class Store:
                     raise TaskConflict(
                         f"issue {issue_number} and task {task_id} do not identify the same existing claim"
                     )
-                if (existing["issue_author"] or "").lower() != issue_author:
+                existing_author = (existing["issue_author"] or "").lower()
+                if existing_author and existing_author != issue_author:
                     raise TaskConflict(
                         f"issue {issue_number} and task {task_id} are already owned by another author"
+                    )
+                if not existing_author and issue_author:
+                    # Backfill ownership for task rows created before this migration.
+                    self.connection.execute(
+                        "UPDATE runs SET issue_author = ? WHERE task_id = ?",
+                        (issue_author, task_id),
                     )
                 if existing["payload_sha256"] != payload_sha256:
                     raise TaskConflict(

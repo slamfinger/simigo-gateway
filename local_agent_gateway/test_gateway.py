@@ -308,7 +308,10 @@ class StoreTests(GatewayTestCase):
         store = Store(self.root / "store")
         self.addCleanup(store.close)
         self.assertTrue(store.claim(1, "task", "hash", "simigo", "analyze"))
-        self.assertFalse(store.claim(1, "task", "hash", "simigo", "analyze"))
+        self.assertFalse(store.claim(1, "task", "hash", "simigo", "analyze", issue_author="trusted-user"))
+        self.assertEqual("trusted-user", store.get("task")["issue_author"])
+        with self.assertRaises(TaskConflict):
+            store.claim(1, "task", "hash", "simigo", "analyze", issue_author="different-user")
         with self.assertRaises(TaskConflict):
             store.claim(1, "task", "changed", "simigo", "analyze")
         with self.assertRaises(TaskConflict):
