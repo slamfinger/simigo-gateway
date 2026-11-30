@@ -95,16 +95,81 @@ The `config_dir` field remains accepted for configuration compatibility. Codex u
 - Predefined checks run with a separate clean environment and no network access.
 
 
-## Inspect the SimiGo task-slot schema
+## SimiGo IS task-slot worker
 
-Before enabling task-slot dispatch, inspect the four existing Information Space surfaces using the read-only probe:
+When `task_slots.enabled=true`, the Gateway uses the SimiGo task-slot board as its only task source. GitHub Issue polling is not run in this mode.
 
-```sh
-local-agent-gateway is-slot-schema
-# or, for a non-default SIMIGO_HOME:
-local-agent-gateway is-slot-schema --database /path/to/simigo.sqlite3
+The ownership boundary is deliberate:
+
+- The Gateway reads `slot_board` using a SQLite `mode=ro` connection.
+- Every slot write is delegated to the existing `~/.simigo/bin/sgo` executable: `claim`, `dispatch`, `state`, and `release`.
+- It does not write `slot_board` or `slot_exclusive` directly. The `UNIQUE(key)` index and the `sgo claim` transaction remain the exclusive-claim authority.
+- `gateway.sqlite3` stores only execution lineage, Codex thread/worktree metadata, and pending feedback retries. It is not a second task queue.
+- `rulings` and `brief_drafts` are not used as queue tables and are not modified by the worker.
+
+Example configuration:
+
+```json
+"task_slots": {
+  "enabled": true,
+  "database_path": "~/.simigo/simigo.sqlite3",
+  "sgo_binary": "~/.simigo/bin/sgo",
+  "session": "local-agent-gateway",
+  "lease_minutes": 180,
+  "command_timeout_seconds": 30,
+  "max_note_chars": 50000,
+  "max_tasks_per_poll": 1
+}
 ```
 
-The probe opens `simigo.sqlite3` with SQLite `mode=ro` and `query_only`, reads only `sqlite_master` and table/index/foreign-key/trigger metadata for `slot_board`, `slot_exclusive`, `rulings`, and `brief_drafts`, and returns no task rows. It does not publish, claim, reopen, or update anything. Exit code 0 means all four surfaces exist; exit code 3 means one or more are absent; inspection errors exit 2.
+The `session` value is the worker identity. Only rows with that exact session and `state=claimed` are eligible for execution. `queued`, `running`, `blocked`, and `delivered` rows are never treated as new tasks. An expired or malformed lease is fail-closed: the Gateway does not acquire, renew, or release it automatically. An operator must explicitly use `slot-dispatch` to reassign the ticket and establish a new claim/lease generation.
 
-This probe is intentionally separate from the current GitHub Issue task source. The Gateway must not invent slot column names, verdict values, reopen semantics, or exclusive-key behavior from table names alone. The actual DDL and unique indexes are the contract for the next slot adapter. In particular, a claim must use the authoritative unique-key transaction in `slot_exclusive`; it must not emulate exclusivity with a read-then-write check in the Gateway.
+### Publishing a task
+
+The `note` must contain the complete task prompt and exactly one existing `local-agent-task:v1` JSON block. Its `task_id` must equal the slot `ticket`. The normal Gateway validation still applies: authorized project, `analyze` or `implement` mode, acceptance criteria, preconfigured checks, and bounded turns. The slot's `base` is passed to Git as the task's base ref/commit.
+
+For example, save this as `/tmp/task-note.md`:
+
+```text
+Inspect the current digest-chain implementation and report the smallest code-level next step.
+
+<!-- local-agent-task:v1
+{
+  "task_id": "DIGEST-P1-001",
+  "project": "simigo",
+  "mode": "analyze",
+  "acceptance": ["Return file-level evidence and a concrete next step"],
+  "checks": ["diff-check"],
+  "max_turns": 8
+}
+-->
+```
+
+Publish through the Gateway; it invokes `sgo claim` and preserves the unique-key transaction:
+
+```sh
+local-agent-gateway slot-publish \
+  --ticket DIGEST-P1-001 \
+  --base origin/main \
+  --exclusive "simigo-worktree,:8000" \
+  --note-file /tmp/task-note.md \
+  --lease-minutes 180
+```
+
+Use `slot-list` to inspect active slots assigned to the configured worker session. Use `slot-dispatch --ticket TICKET` only for an explicit human-authorized re-dispatch; it is not an automatic lease-recovery mechanism.
+
+### Continuous execution and closure
+
+`local-agent-gateway once` processes up to `max_tasks_per_poll` eligible slots. `local-agent-gateway serve` repeats that poll at `poll_seconds`.
+
+For each task the worker:
+
+1. Validates the note against the existing task schema and checks that `ticket == task_id`.
+2. Atomically records the dispatch generation in the local execution mirror, then calls `sgo state SLOT --state running`.
+3. Performs the existing bounded IS historical retrieval (when enabled), executes the configured local Agent in the existing isolated worktree, and archives evidence.
+4. On success, calls `sgo state SLOT --state delivered`, then `sgo release SLOT --verdict "DELIVERED: ..."`. On a rejected task note it uses `blocked` plus `REJECTED:`; on an execution failure it uses `blocked` plus `ABORTED:`.
+5. Records the local feedback state before attempting the IS update. If state/release reporting fails, the next poll reconciles the saved feedback instead of rerunning the Agent. A later explicit `sgo dispatch` changes `claimed_at`, which creates a new local attempt generation.
+
+A `DELIVERED` verdict includes task identity, resolved base commit, check outcomes, local evidence/archive path and archive SHA-256. The Gateway does not claim to commit, push, create a PR, or merge. Final slot state and verdict in SimiGo remain authoritative; local `slot_runs` are only execution/recovery evidence.
+
+The read-only schema probe remains available as `local-agent-gateway is-slot-schema`. It reports metadata only and reads zero slot rows.

@@ -1,7 +1,9 @@
 {
   "github_repo": "your-github-user/task-queue",
   "github_label": "agent-task",
-  "trusted_authors": ["your-github-login"],
+  "trusted_authors": [
+    "your-github-login"
+  ],
   "state_dir": "~/.local/state/local-agent-gateway",
   "worktree_root": "~/.local/state/local-agent-gateway/worktrees",
   "evidence_root": "~/.local/state/local-agent-gateway/evidence",
@@ -55,5 +57,15 @@
       "/opt/homebrew",
       "/Applications"
     ]
+  },
+  "task_slots": {
+    "enabled": false,
+    "database_path": "~/.simigo/simigo.sqlite3",
+    "sgo_binary": "~/.simigo/bin/sgo",
+    "session": "local-agent-gateway",
+    "lease_minutes": 180,
+    "command_timeout_seconds": 30,
+    "max_note_chars": 50000,
+    "max_tasks_per_poll": 1
   }
 }

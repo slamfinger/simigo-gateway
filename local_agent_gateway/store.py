@@ -59,6 +59,30 @@ class Store:
         )
         self.connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS slot_runs (
+                slot_id TEXT PRIMARY KEY,
+                ticket TEXT NOT NULL,
+                session TEXT NOT NULL,
+                claimed_at TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 1,
+                task_id TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                evidence_dir TEXT,
+                archive_path TEXT,
+                archive_sha256 TEXT,
+                error TEXT,
+                verdict TEXT,
+                result_json TEXT,
+                target_state TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self.connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS rejections (
                 issue_number INTEGER PRIMARY KEY,
                 body_sha256 TEXT NOT NULL,
@@ -79,6 +103,11 @@ class Store:
             )
             """
         )
+        existing_slot_columns = {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(slot_runs)")
+        }
+        if "target_state" not in existing_slot_columns:
+            self.connection.execute("ALTER TABLE slot_runs ADD COLUMN target_state TEXT")
         existing_columns = {
             row["name"] for row in self.connection.execute("PRAGMA table_info(runs)")
         }
@@ -135,6 +164,99 @@ class Store:
                 (task_id, issue_number, issue_author, payload_sha256, project, mode, utc_now()),
             )
             return True
+
+
+    def claim_slot(self, slot_id: str, ticket: str, session: str, claimed_at: str,
+                   payload_sha256: str) -> bool:
+        """Atomically mirror one authoritative IS claim; this table is not a queue."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            existing = self.connection.execute(
+                "SELECT * FROM slot_runs WHERE slot_id = ?", (slot_id,)
+            ).fetchone()
+            if existing is None:
+                self.connection.execute(
+                    """
+                    INSERT INTO slot_runs (
+                        slot_id, ticket, session, claimed_at, payload_sha256,
+                        status, attempts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'claimed', 1, ?)
+                    """,
+                    (slot_id, ticket, session, claimed_at, payload_sha256, utc_now()),
+                )
+                return True
+            if (
+                existing["claimed_at"] == claimed_at
+                and existing["session"] == session
+                and existing["payload_sha256"] == payload_sha256
+            ):
+                # A same-generation claim is never executed twice. Only a failed
+                # transition to IS running may be retried without a new dispatch.
+                if existing["status"] != "handoff_failed":
+                    return False
+                self.connection.execute(
+                    "UPDATE slot_runs SET status = 'claimed', error = NULL WHERE slot_id = ?",
+                    (slot_id,),
+                )
+                return True
+            self.connection.execute(
+                """
+                UPDATE slot_runs
+                   SET ticket = ?, session = ?, claimed_at = ?, payload_sha256 = ?,
+                       status = 'claimed', attempts = attempts + 1, task_id = NULL,
+                       started_at = NULL, finished_at = NULL, evidence_dir = NULL,
+                       archive_path = NULL, archive_sha256 = NULL, error = NULL,
+                       verdict = NULL, result_json = NULL, target_state = NULL
+                 WHERE slot_id = ?
+                """,
+                (ticket, session, claimed_at, payload_sha256, slot_id),
+            )
+            return True
+
+    def get_slot_run_by_ticket(self, ticket: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            """
+            SELECT * FROM slot_runs
+             WHERE ticket = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1
+            """,
+            (ticket,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def update_slot_run(self, slot_id: str, **fields: Any) -> None:
+        allowed = {
+            "status", "task_id", "started_at", "finished_at", "evidence_dir",
+            "archive_path", "archive_sha256", "error", "verdict", "result_json", "target_state",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown slot run fields: {sorted(unknown)}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in sorted(fields))
+        values = [fields[key] for key in sorted(fields)]
+        with self.connection:
+            cursor = self.connection.execute(
+                f"UPDATE slot_runs SET {assignments} WHERE slot_id = ?",
+                (*values, slot_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(slot_id)
+
+    def get_slot_run(self, slot_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM slot_runs WHERE slot_id = ?", (slot_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_slot_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT * FROM slot_runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def claim_rejection(self, issue_number: int, body_sha256: str, reason: str) -> bool:
         with self.connection:

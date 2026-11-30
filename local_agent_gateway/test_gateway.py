@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from local_agent_gateway.is_schema import inspect_task_slot_schema
 from local_agent_gateway.model import (
     ConfigError,
     InformationSpaceConfig,
+    TaskSlotConfig,
     TaskError,
     forbidden_path,
     load_config,
@@ -31,7 +33,8 @@ from local_agent_gateway.model import (
 )
 from local_agent_gateway.runner import CodexExecutor, QoderExecutor, CommandResult, Runner, write_sandbox_profile
 from local_agent_gateway.service import Service
-from local_agent_gateway.store import Store, TaskConflict
+from local_agent_gateway.store import Store, TaskConflict, utc_now
+from local_agent_gateway.task_slots import TaskSlot, TaskSlotClient, TaskSlotError, lease_expired
 
 
 TASK_BODY = """<!-- local-agent-task:v1
@@ -116,7 +119,7 @@ class GatewayTestCase(unittest.TestCase):
         self.write_config()
 
     def write_config(self, *, checks=None, include_diff=False, information_space=None,
-                     executor_kind="qoder") -> None:
+                     task_slots=None, executor_kind="qoder") -> None:
         self.config_path.write_text(json.dumps({
             "github_repo": "example/private-queue",
             "github_label": "agent-task",
@@ -132,6 +135,7 @@ class GatewayTestCase(unittest.TestCase):
             "max_comment_chunks": 4,
             "include_diff": include_diff,
             "information_space": information_space or {},
+            "task_slots": task_slots or {},
             "projects": {
                 "simigo": {
                     "repository": str(self.repo.root),
@@ -1103,6 +1107,368 @@ class ServiceTests(GatewayTestCase):
         self.assertEqual(1, len(github.comments))
         self.assertEqual(0, runner.executor.calls)
 
+
+
+
+class TaskSlotClientTests(GatewayTestCase):
+    def make_slot_db(self, path: Path) -> None:
+        connection = sqlite3.connect(path)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE slot_board (
+                    slot_id TEXT PRIMARY KEY,
+                    ticket TEXT NOT NULL,
+                    session TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    base TEXT,
+                    pr TEXT,
+                    branch TEXT,
+                    commit_sha TEXT,
+                    note TEXT,
+                    claimed_at TEXT,
+                    lease_until TEXT,
+                    released_at TEXT,
+                    verdict TEXT
+                );
+                CREATE TABLE slot_exclusive (slot_id TEXT NOT NULL, key TEXT NOT NULL);
+                CREATE UNIQUE INDEX ux_slot_exclusive ON slot_exclusive(key);
+                CREATE TABLE rulings (
+                    ruling_id TEXT PRIMARY KEY, topic TEXT, owner_words TEXT,
+                    ruling TEXT, supersedes TEXT, surface TEXT
+                );
+                CREATE TABLE brief_drafts (
+                    draft_id TEXT PRIMARY KEY, lane TEXT, text TEXT, status TEXT
+                );
+                """
+            )
+            future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            now = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                """
+                INSERT INTO slot_board VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                ("slot-1", "test-task", "worker-a", "claimed", "HEAD", "", "", "",
+                 TASK_BODY, now, future, "", ""),
+            )
+            connection.execute(
+                """
+                INSERT INTO slot_board VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                ("slot-2", "other-task", "worker-b", "claimed", "HEAD", "", "", "",
+                 TASK_BODY, now, future, "", ""),
+            )
+            connection.execute(
+                """
+                INSERT INTO slot_board VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                ("slot-3", "running-task", "worker-a", "running", "HEAD", "", "", "",
+                 TASK_BODY, now, future, "", ""),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def slot_config(self, database: Path) -> TaskSlotConfig:
+        return TaskSlotConfig(
+            enabled=True,
+            database_path=database,
+            sgo_binary=database.parent / "bin" / "sgo",
+            session="worker-a",
+            lease_minutes=180,
+            command_timeout_seconds=5,
+            max_note_chars=50000,
+            max_tasks_per_poll=1,
+        )
+
+    def test_reads_only_claimed_slots_for_configured_session(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self.make_slot_db(database)
+        client = TaskSlotClient(self.slot_config(database))
+
+        assigned = client.assigned()
+
+        self.assertEqual(["slot-1"], [slot.slot_id for slot in assigned])
+        self.assertEqual("test-task", assigned[0].ticket)
+        self.assertEqual("HEAD", assigned[0].base)
+
+    def test_doctor_checks_four_surfaces_and_unique_exclusive_key(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self.make_slot_db(database)
+        binary = database.parent / "bin" / "sgo"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+        binary.chmod(0o755)
+        status = TaskSlotClient(self.slot_config(database)).doctor()
+        self.assertTrue(status["exclusive_key_unique"])
+        self.assertEqual("worker-a", status["session"])
+
+    def test_publish_uses_sgo_claim_and_passes_note_as_single_argument(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self.make_slot_db(database)
+        client = TaskSlotClient(self.slot_config(database))
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured["command"] = command
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(command, 0, "created slot-4", "")
+
+        with patch("local_agent_gateway.task_slots.subprocess.run", side_effect=fake_run):
+            output = client.publish(
+                ticket="test-task", note=TASK_BODY, base="HEAD",
+                exclusive_keys=("worktree:/tmp/one", ":8000"), lease_minutes=90,
+            )
+        self.assertEqual("created slot-4", output)
+        self.assertEqual("claim", captured["command"][1])
+        self.assertEqual("test-task", captured["command"][2])
+        self.assertIn("worktree:/tmp/one,:8000", captured["command"])
+        self.assertIn(TASK_BODY, captured["command"])
+        self.assertEqual(str(database.parent), captured["env"]["SIMIGO_HOME"])
+
+    def test_sgo_exclusive_conflict_is_returned_as_blocked_error(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self.make_slot_db(database)
+        client = TaskSlotClient(self.slot_config(database))
+
+        def blocked(command, **kwargs):
+            return subprocess.CompletedProcess(command, 2, "", "BLOCKED: key already held")
+
+        with patch("local_agent_gateway.task_slots.subprocess.run", side_effect=blocked):
+            with self.assertRaisesRegex(TaskSlotError, "BLOCKED"):
+                client.publish(ticket="test-task", note=TASK_BODY, base="HEAD")
+
+    def test_lease_expiry_is_detected_but_does_not_mutate_slot(self) -> None:
+        self.assertTrue(lease_expired("2000-01-01T00:00:00+00:00"))
+        self.assertFalse(lease_expired("2999-01-01T00:00:00+00:00"))
+        self.assertTrue(lease_expired("not-a-time"))
+
+
+class TaskSlotServiceTests(GatewayTestCase):
+    def test_claimed_slot_runs_once_and_releases_with_evidence(self) -> None:
+        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        slot = TaskSlot(
+            slot_id="slot-uuid-1", ticket="test-task", session="worker-a",
+            state="claimed", base="HEAD", pr="", branch="", commit_sha="",
+            note=TASK_BODY, claimed_at=now, lease_until=future,
+            released_at="", verdict="",
+        )
+
+        class FakeSlots:
+            def __init__(self):
+                self.current = slot
+                self.transitions = []
+                self.releases = []
+
+            def assigned(self):
+                return [self.current] if self.current.state == "claimed" else []
+
+            def get_slot(self, slot_id):
+                return self.current if self.current.slot_id == slot_id else None
+
+            def list_active(self, *, session=None):
+                return [self.current] if self.current.state != "released" else []
+
+            def set_state(self, slot_id, state):
+                self.transitions.append(state)
+                self.current = replace(self.current, state=state)
+                return ""
+
+            def release(self, slot_id, verdict):
+                self.releases.append(verdict)
+                self.current = replace(
+                    self.current, state="released", released_at=utc_now(), verdict=verdict,
+                )
+                return ""
+
+        class CapturingRunner:
+            def __init__(self):
+                self.calls = 0
+                self.task = None
+
+            def run(self, task):
+                self.calls += 1
+                self.task = task
+                return {
+                    "task_id": task.task_id, "project": task.project, "mode": task.mode,
+                    "status": "succeeded", "base_commit": "abc123",
+                    "evidence_dir": str(self.root / "evidence"),
+                    "archive_path": str(self.root / "evidence.tar.gz"),
+                    "archive_sha256": "deadbeef", "checks": [{"name": "unit", "exit_code": 0}],
+                }
+
+        task_slots_config = {
+            "enabled": True, "database_path": str(self.root / "simigo.sqlite3"),
+            "sgo_binary": str(self.root / "bin" / "sgo"), "session": "worker-a",
+        }
+        self.write_config(task_slots=task_slots_config)
+        slots = FakeSlots()
+        runner = CapturingRunner()
+        runner.root = self.root
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        service = Service(self.config, runner=runner, store=store, task_slots=slots)
+
+        self.assertTrue(service.slot_once())
+        self.assertEqual(1, runner.calls)
+        self.assertEqual("HEAD", runner.task.base_ref)
+        self.assertEqual(["running", "delivered"], slots.transitions)
+        self.assertEqual("released", slots.current.state)
+        self.assertTrue(slots.releases[0].startswith("DELIVERED:"))
+        self.assertIn("archive_sha256=deadbeef", slots.releases[0])
+        saved = store.get_slot_run("slot-uuid-1")
+        self.assertEqual("succeeded", saved["status"])
+        self.assertEqual(1, saved["attempts"])
+
+    def test_slot_run_mirror_allows_retry_only_after_new_dispatch_generation(self) -> None:
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        self.assertTrue(store.claim_slot("slot", "ticket", "worker", "2026-11-30T10:00:00", "hash"))
+        store.update_slot_run("slot", status="running")
+        self.assertFalse(store.claim_slot("slot", "ticket", "worker", "2026-11-30T10:00:00", "hash"))
+        self.assertTrue(store.claim_slot("slot", "ticket", "worker", "2026-11-30T11:00:00", "hash"))
+        saved = store.get_slot_run("slot")
+        self.assertEqual("claimed", saved["status"])
+        self.assertEqual(2, saved["attempts"])
+
+
+    def test_slot_continuation_resumes_parent_codex_thread_and_worktree(self) -> None:
+        self.write_config(executor_kind="codex", task_slots={
+            "enabled": True,
+            "database_path": str(self.root / "simigo.sqlite3"),
+            "sgo_binary": str(self.root / "bin" / "sgo"),
+            "session": "worker-a",
+        })
+        parent_worktree = self.config.worktree_root / "parent-worktree"
+        parent_worktree.mkdir(parents=True)
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        self.assertTrue(
+            store.claim_slot("parent-slot", "parent-task", "worker-a", "2026-11-30T10:00:00", "parent")
+        )
+        store.update_slot_run(
+            "parent-slot",
+            status="succeeded",
+            result_json=json.dumps({
+                "task_id": "parent-task", "project": "simigo", "mode": "analyze",
+                "codex_session_id": "thread-parent-123",
+                "worktree_key": "parent-worktree",
+                "worktree_path": str(parent_worktree),
+            }),
+        )
+        body = TASK_BODY.replace('"test-task"', '"followup-task"').replace(
+            '"max_turns": 3',
+            '"max_turns": 3,\n  "continue_from": "parent-task"',
+        )
+        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        slot = TaskSlot(
+            slot_id="followup-slot", ticket="followup-task", session="worker-a",
+            state="claimed", base="HEAD", pr="", branch="", commit_sha="",
+            note=body, claimed_at=now, lease_until=future,
+            released_at="", verdict="",
+        )
+
+        class FakeSlots:
+            def __init__(self):
+                self.current = slot
+                self.transitions = []
+                self.released = False
+
+            def get_slot(self, slot_id):
+                return self.current
+
+            def set_state(self, slot_id, state):
+                self.transitions.append(state)
+                self.current = replace(self.current, state=state)
+                return ""
+
+            def release(self, slot_id, verdict):
+                self.released = True
+                self.current = replace(self.current, state="released", verdict=verdict)
+                return ""
+
+            def assigned(self):
+                return [self.current] if self.current.state == "claimed" else []
+
+        class CapturingRunner:
+            def __init__(self):
+                self.task = None
+
+            def run(self, task):
+                self.task = task
+                return {
+                    "task_id": task.task_id, "project": task.project, "mode": task.mode,
+                    "status": "succeeded", "base_commit": "abc123",
+                    "codex_session_id": task.codex_session_id,
+                    "worktree_key": task.worktree_key,
+                    "worktree_path": str(parent_worktree),
+                    "evidence_dir": str(self.root / "evidence"),
+                    "archive_path": str(self.root / "archive.tar.gz"),
+                    "archive_sha256": "cafe",
+                    "checks": [],
+                }
+
+        runner = CapturingRunner()
+        runner.root = self.root
+        slots = FakeSlots()
+        service = Service(
+            self.config, runner=runner, store=store, task_slots=slots,
+        )
+
+        self.assertEqual("succeeded", service.process_task_slot(slot))
+        self.assertEqual("thread-parent-123", runner.task.codex_session_id)
+        self.assertEqual("parent-worktree", runner.task.worktree_key)
+        self.assertEqual(["running", "delivered"], slots.transitions)
+        self.assertTrue(slots.released)
+
+    def test_stale_feedback_never_closes_a_new_dispatch_generation(self) -> None:
+        self.write_config(task_slots={
+            "enabled": True,
+            "database_path": str(self.root / "simigo.sqlite3"),
+            "sgo_binary": str(self.root / "bin" / "sgo"),
+            "session": "worker-a",
+        })
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        self.assertTrue(
+            store.claim_slot("slot-one", "ticket-one", "worker-a", "old-claim", "old-hash")
+        )
+        store.update_slot_run(
+            "slot-one", status="feedback_pending",
+            verdict="DELIVERED: old evidence", target_state="delivered",
+            result_json=json.dumps({"status": "succeeded"}),
+        )
+        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        current = TaskSlot(
+            slot_id="slot-one", ticket="ticket-one", session="worker-a",
+            state="claimed", base="HEAD", pr="", branch="", commit_sha="",
+            note=TASK_BODY, claimed_at="new-claim", lease_until=future,
+            released_at="", verdict="",
+        )
+
+        class FakeSlots:
+            set_state_calls = 0
+            release_calls = 0
+
+            def get_slot(self, slot_id):
+                return current
+
+            def set_state(self, slot_id, state):
+                self.set_state_calls += 1
+                raise AssertionError("stale feedback must not change the new generation")
+
+            def release(self, slot_id, verdict):
+                self.release_calls += 1
+                raise AssertionError("stale feedback must not release the new generation")
+
+        slots = FakeSlots()
+        service = Service(self.config, store=store, task_slots=slots)
+        self.assertTrue(service._apply_slot_feedback("slot-one"))
+        self.assertEqual(0, slots.set_state_calls)
+        self.assertEqual(0, slots.release_calls)
+        self.assertEqual("superseded_feedback", store.get_slot_run("slot-one")["status"])
 
 class EvidenceTests(GatewayTestCase):
     def test_redaction(self) -> None:

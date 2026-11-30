@@ -81,6 +81,18 @@ class InformationSpaceConfig:
 
 
 @dataclass(frozen=True)
+class TaskSlotConfig:
+    enabled: bool
+    database_path: Path
+    sgo_binary: Path
+    session: str
+    lease_minutes: int
+    command_timeout_seconds: int
+    max_note_chars: int
+    max_tasks_per_poll: int
+
+
+@dataclass(frozen=True)
 class GatewayConfig:
     github_repo: str
     github_label: str
@@ -98,6 +110,7 @@ class GatewayConfig:
     projects: dict[str, ProjectConfig]
     executor: ExecutorConfig
     information_space: InformationSpaceConfig
+    task_slots: TaskSlotConfig
 
 
 @dataclass(frozen=True)
@@ -115,6 +128,7 @@ class Task:
     research_context: str = ""
     codex_session_id: str | None = None
     worktree_key: str | None = None
+    base_ref: str | None = None
 
     @property
     def payload_sha256_input(self) -> str:
@@ -129,6 +143,7 @@ class Task:
                 "prompt": self.prompt,
                 "is_query": self.is_query,
                 "continue_from": self.continue_from,
+                "base_ref": self.base_ref,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -175,7 +190,7 @@ def load_config(path: Path) -> GatewayConfig:
         "github_repo", "github_label", "trusted_authors", "state_dir", "worktree_root",
         "evidence_root", "poll_seconds", "task_timeout_seconds", "check_timeout_seconds",
         "default_max_turns", "max_comment_chars", "max_comment_chunks", "include_diff",
-        "projects", "executor", "information_space",
+        "projects", "executor", "information_space", "task_slots",
     }
     unknown = set(root) - allowed
     if unknown:
@@ -284,6 +299,46 @@ def load_config(path: Path) -> GatewayConfig:
         ),
     )
 
+
+    task_slots_raw = _object(root.get("task_slots", {}), "task_slots")
+    task_slot_keys = {
+        "enabled", "database_path", "sgo_binary", "session", "lease_minutes",
+        "command_timeout_seconds", "max_note_chars", "max_tasks_per_poll",
+    }
+    unknown_task_slots = set(task_slots_raw) - task_slot_keys
+    if unknown_task_slots:
+        raise ConfigError(f"unknown task_slots keys: {', '.join(sorted(unknown_task_slots))}")
+    slots_enabled = task_slots_raw.get("enabled", False)
+    if not isinstance(slots_enabled, bool):
+        raise ConfigError("task_slots.enabled must be a boolean")
+    database_path = absolute_path(_string(
+        task_slots_raw.get("database_path", str(Path.home() / ".simigo" / "simigo.sqlite3")),
+        "task_slots.database_path",
+    ))
+    sgo_binary = absolute_path(_string(
+        task_slots_raw.get("sgo_binary", str(database_path.parent / "bin" / "sgo")),
+        "task_slots.sgo_binary",
+    ))
+    task_slots = TaskSlotConfig(
+        enabled=slots_enabled,
+        database_path=database_path,
+        sgo_binary=sgo_binary,
+        session=_string(task_slots_raw.get("session", "local-agent-gateway"), "task_slots.session"),
+        lease_minutes=_integer(task_slots_raw.get("lease_minutes", 180), "task_slots.lease_minutes", 1, 10080),
+        command_timeout_seconds=_integer(
+            task_slots_raw.get("command_timeout_seconds", 30),
+            "task_slots.command_timeout_seconds", 1, 300,
+        ),
+        max_note_chars=_integer(
+            task_slots_raw.get("max_note_chars", 50000),
+            "task_slots.max_note_chars", 1000, 50000,
+        ),
+        max_tasks_per_poll=_integer(
+            task_slots_raw.get("max_tasks_per_poll", 1),
+            "task_slots.max_tasks_per_poll", 1, 20,
+        ),
+    )
+
     include_diff = root.get("include_diff", False)
     if not isinstance(include_diff, bool):
         raise ConfigError("include_diff must be a boolean")
@@ -322,6 +377,7 @@ def load_config(path: Path) -> GatewayConfig:
         projects=projects,
         executor=executor,
         information_space=information_space,
+        task_slots=task_slots,
     )
 
 

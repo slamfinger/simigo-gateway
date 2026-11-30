@@ -699,9 +699,10 @@ class Runner:
                     raise ExecutorError("continuation path is not a registered Git worktree")
                 base = _git(worktree, "rev-parse", "HEAD").stdout.decode().strip()
             else:
+                selected_base_ref = task.base_ref or project.base_ref
                 base = _git(
                     repository, "rev-parse", "--verify", "--end-of-options",
-                    f"{project.base_ref}^{{commit}}",
+                    f"{selected_base_ref}^{{commit}}",
                 ).stdout.decode().strip()
                 if worktree.exists() or worktree.is_symlink():
                     raise ExecutorError(f"refusing to reuse an existing worktree: {worktree}")

@@ -25,6 +25,22 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("once", help="poll the queue once and run eligible tasks")
     commands.add_parser("serve", help="poll continuously")
     commands.add_parser("status", help="show local run state as JSON")
+    commands.add_parser("slot-list", help="list active SimiGo task slots assigned to this session")
+    commands.add_parser("slot-status", help="show local slot execution and feedback history")
+    publish_command = commands.add_parser(
+        "slot-publish", help="publish a validated task note through sgo claim",
+    )
+    publish_command.add_argument("--ticket", required=True)
+    publish_command.add_argument("--base", required=True)
+    publish_command.add_argument("--note-file", type=Path, required=True)
+    publish_command.add_argument("--exclusive", default="", help="comma-separated exclusive keys")
+    publish_command.add_argument("--lease-minutes", type=int)
+    dispatch_command = commands.add_parser(
+        "slot-dispatch", help="explicitly redispatch an existing active ticket through sgo dispatch",
+    )
+    dispatch_command.add_argument("--ticket", required=True)
+    dispatch_command.add_argument("--note-file", type=Path)
+    dispatch_command.add_argument("--lease-minutes", type=int)
     schema_command = commands.add_parser(
         "is-slot-schema",
         help="inspect SimiGo task-slot schema without reading or modifying table rows",
@@ -53,6 +69,34 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             service.doctor()
             print("gateway checks passed")
+            return 0
+        if args.command == "slot-list":
+            print(json.dumps(service.list_task_slots(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "slot-status":
+            print(json.dumps(service.slot_status(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command in {"slot-publish", "slot-dispatch"}:
+            note = None
+            if args.note_file is not None:
+                note_path = args.note_file.expanduser()
+                metadata = note_path.lstat()
+                if note_path.is_symlink() or not note_path.is_file():
+                    raise ValueError("task note file must be a regular, non-symlink file")
+                note = note_path.read_text(encoding="utf-8")
+            if args.command == "slot-publish":
+                exclusive = tuple(
+                    item.strip() for item in args.exclusive.split(",") if item.strip()
+                )
+                result = service.publish_task_slot(
+                    ticket=args.ticket, note=note or "", base=args.base,
+                    exclusive_keys=exclusive, lease_minutes=args.lease_minutes,
+                )
+            else:
+                result = service.dispatch_task_slot(
+                    ticket=args.ticket, note=note, lease_minutes=args.lease_minutes,
+                )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "once":
             return 0 if service.once() else 1
