@@ -160,6 +160,8 @@ class GatewayRESTAPI:
 
     @staticmethod
     def _query(raw_query: str) -> dict[str, str]:
+        if raw_query == "":
+            return {}
         try:
             pairs = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True)
         except ValueError:
