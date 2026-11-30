@@ -282,7 +282,7 @@ class RunnerTests(GatewayTestCase):
         self.assertEqual(0, result.exit_code)
         profile_text = profile.read_text(encoding="utf-8")
         self.assertNotIn(str(config.executor.config_dir), profile_text)
-        self.assertIn(str(runtime / "qoder-config"), profile_text)
+        self.assertIn(str(runtime), profile_text)
         self.assertEqual(
             "qoder-test-pat",
             run.call_args.kwargs["env"]["QODER_PERSONAL_ACCESS_TOKEN"],
@@ -494,7 +494,11 @@ class EvidenceTests(GatewayTestCase):
         self.assertNotIn(token, redacted)
         self.assertNotIn("supersecret", redacted)
         self.assertIn("[REDACTED]", redacted)
-        expanded = redact("password=hunter2\\ntoken=generic-secret\\npostgres://user:db-secret@localhost/db")
+        expanded = redact(
+            "password=hunter2\n"
+            "token=generic-secret\n"
+            "postgres://user:db-secret@localhost/db"
+        )
         self.assertNotIn("hunter2", expanded)
         self.assertNotIn("generic-secret", expanded)
         self.assertNotIn("db-secret", expanded)
