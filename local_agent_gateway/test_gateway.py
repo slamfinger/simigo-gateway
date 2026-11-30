@@ -9,6 +9,7 @@ from dataclasses import replace
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,7 +33,9 @@ from local_agent_gateway.model import (
     normalize_repo_path,
     parse_task,
 )
-from local_agent_gateway.runner import CodexExecutor, QoderExecutor, CommandResult, Runner, write_sandbox_profile
+from local_agent_gateway.runner import (
+    CodexExecutor, QoderExecutor, CommandResult, Runner, _user_temp_dir, write_sandbox_profile,
+)
 from local_agent_gateway.service import Service
 from local_agent_gateway.store import Store, TaskConflict, utc_now
 from local_agent_gateway.task_slots import TaskSlot, TaskSlotClient, TaskSlotError, lease_expired
@@ -50,6 +53,31 @@ TASK_BODY = """<!-- local-agent-task:v1
 -->
 Inspect the repository without changing files.
 """
+
+
+def _nested_sandbox_allowed() -> bool:
+    """True when this process can create its own seatbelt.
+
+    Gateway checks already run inside the gateway's macOS sandbox, where nesting
+    another `sandbox-exec` is refused by the kernel, so the real-sandbox tests
+    are only meaningful on an unsandboxed host.
+    """
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        profile = Path(directory) / "probe.sb"
+        profile.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
+        try:
+            completed = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-f", str(profile), "/usr/bin/true"],
+                capture_output=True, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return completed.returncode == 0
+
+
+NESTED_SANDBOX = _nested_sandbox_allowed()
 
 
 class Repo:
@@ -576,6 +604,10 @@ class RunnerTests(GatewayTestCase):
 
         source_home = self.root / "personal-codex-home"
         source_home.mkdir(mode=0o700)
+        # The deny list only covers credential directories that exist, so give this
+        # test its own HOME instead of depending on the machine running it.
+        fake_home = self.root / "fake-home"
+        (fake_home / ".ssh").mkdir(parents=True)
         source_auth = source_home / "auth.json"
         source_auth.write_text('{"session":"personal-chatgpt-login"}\n', encoding="utf-8")
         source_auth.chmod(0o600)
@@ -599,7 +631,7 @@ class RunnerTests(GatewayTestCase):
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
 
-        with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}, clear=False):
+        with patch.dict(os.environ, {"CODEX_HOME": str(source_home), "HOME": str(fake_home)}, clear=False):
             with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
                 with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
                     executor.preflight()
@@ -632,7 +664,7 @@ class RunnerTests(GatewayTestCase):
         self.assertIn('cli_auth_credentials_store = "file"', codex_config)
         self.assertIn('default_permissions = "gateway-workspace"', codex_config)
         self.assertIn(f'"{permanent_home}" = "deny"', codex_config)
-        self.assertIn(f'"{Path.home() / ".ssh"}" = "deny"', codex_config)
+        self.assertIn(f'"{fake_home / ".ssh"}" = "deny"', codex_config)
         self.assertNotIn('":root"', codex_config)
         self.assertIn("Acceptance criteria:", kwargs["input"])
         self.assertIn("Task is complete", kwargs["input"])
@@ -652,7 +684,7 @@ class RunnerTests(GatewayTestCase):
             worktree_key="test-task",
             continue_from="test-task",
         )
-        with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}, clear=False):
+        with patch.dict(os.environ, {"CODEX_HOME": str(source_home), "HOME": str(fake_home)}, clear=False):
             with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
                 with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
                     result2 = executor.run(second_task, worktree, runtime2, profile2)
@@ -735,8 +767,11 @@ class RunnerTests(GatewayTestCase):
         self.assertIn("evidence copy failed", result["error"])
         self.assertEqual("unchanged\n", victim.read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(NESTED_SANDBOX, "cannot create a nested seatbelt inside the check sandbox")
     def test_real_sandbox_allows_worktree_and_denies_outside_write(self) -> None:
-        outside = self.repo.root / "should-not-write.txt"
+        # Outside the worktree *and* outside the granted temp directory, but still
+        # somewhere this user may normally write, so a refusal proves the profile.
+        outside = Path("/private/var/tmp") / f"gateway-sandbox-probe-{uuid.uuid4().hex}.txt"
         allowed_code = "from pathlib import Path; Path('allowed.txt').write_text('ok')"
         denied_code = f"from pathlib import Path; Path({str(outside)!r}).write_text('bad')"
         self.write_config(checks={
@@ -752,6 +787,7 @@ class RunnerTests(GatewayTestCase):
         denied = next(check for check in result["checks"] if check["name"] == "sandbox-denied")
         self.assertNotEqual(0, denied["exit_code"])
 
+    @unittest.skipUnless(NESTED_SANDBOX, "cannot create a nested seatbelt inside the check sandbox")
     def test_real_sandbox_denies_reads_of_tracked_env_files(self) -> None:
         secret = self.repo.root / ".env"
         secret.write_text("GATEWAY_SENTINEL=must-not-be-readable\\n", encoding="utf-8")
@@ -778,8 +814,12 @@ class RunnerTests(GatewayTestCase):
         self.assertIn('(allow file-write* (literal "/dev/null"))', text)
         self.assertIn("(deny file-write*", text)
         self.assertIn(".git", text)
-
-
+        scratch = _user_temp_dir()
+        self.assertIsNotNone(scratch)
+        # Without this grant every refused temp write retries until the check
+        # times out (measured: 240 s instead of 5 s for this very suite).
+        self.assertIn(f'(subpath "{scratch}")', text)
+        self.assertNotIn("(subpath \"/\")", text)
 
     def test_codex_continuation_reuses_only_registered_worktree_from_same_repository(self) -> None:
         self.write_config(executor_kind="codex")
@@ -1650,6 +1690,24 @@ class GatewayRESTAPITests(GatewayTestCase):
         self.assertEqual(1, listing["count"])
         self.assertEqual(["slot-api-1"], [row["slot_id"] for row in listing["tasks"]])
         self.assertNotIn("local-agent-task:v1", listing["tasks"][0]["note_preview"])
+
+    def test_task_list_empty_query_uses_default_limit_and_rejects_unknown_parameter(self) -> None:
+        api, slots = self.make_api()
+        first = slots.rows[0]
+        slots.rows.extend(
+            replace(first, slot_id=f"slot-api-{index}")
+            for index in range(2, 52)
+        )
+
+        status, listing = api.handle("GET", "/v1/tasks")
+        self.assertEqual(200, status)
+        self.assertEqual(51, listing["count"])
+        self.assertEqual(50, listing["returned"])
+        self.assertTrue(listing["truncated"])
+
+        with self.assertRaises(APIError) as caught:
+            api.handle("GET", "/v1/tasks?unknown=value")
+        self.assertEqual(400, caught.exception.status)
 
     def test_get_task_and_execution_do_not_disclose_codex_or_absolute_paths(self) -> None:
         api, _ = self.make_api()

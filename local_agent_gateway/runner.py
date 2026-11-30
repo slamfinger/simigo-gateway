@@ -65,6 +65,7 @@ def _sbpl(path: Path) -> str:
 
 
 def _sensitive_worktree_paths(worktree: Path) -> list[Path]:
+    """Return credential-like paths inside the worktree that the sandbox must hide."""
     sensitive: list[Path] = []
     for root, directories, filenames in os.walk(worktree, followlinks=False):
         for name in list(directories) + filenames:
@@ -80,6 +81,22 @@ def _sensitive_worktree_paths(worktree: Path) -> list[Path]:
     return sensitive
 
 
+def _user_temp_dir() -> Path | None:
+    """This user's private temp directory, i.e. /private/var/folders/<xx>/<hash>/T.
+
+    Without write access there the tools a check runs keep retrying a refused
+    temp write, which turned a five-second test suite into a ten-minute one.
+    """
+    if platform.system() != "Darwin":
+        return None
+    import ctypes
+
+    buffer = ctypes.create_string_buffer(2048)
+    if not ctypes.CDLL(None, use_errno=True).confstr(65537, buffer, 2048):  # _CS_DARWIN_USER_TEMP_DIR
+        return None
+    return Path(buffer.value.decode("utf-8", "replace")).resolve()
+
+
 def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
                           read_allowlist: tuple[Path, ...], *, allow_network: bool,
                           write_allowlist: tuple[Path, ...] = ()) -> None:
@@ -92,6 +109,10 @@ def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
     read_paths.update({worktree, runtime_dir})
     write_paths = {worktree, runtime_dir}
     write_paths.update(Path(value).resolve() for value in write_allowlist)
+    scratch = _user_temp_dir()
+    if scratch is not None:
+        read_paths.add(scratch)
+        write_paths.add(scratch)
     lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)",
              "(allow mach-lookup)", "(allow file-read-metadata)",
              '(allow file-read-data (literal "/"))']
