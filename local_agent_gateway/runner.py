@@ -79,7 +79,8 @@ def _sensitive_worktree_paths(worktree: Path) -> list[Path]:
 
 
 def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
-                          read_allowlist: tuple[Path, ...], *, allow_network: bool) -> None:
+                          read_allowlist: tuple[Path, ...], *, allow_network: bool,
+                          write_allowlist: tuple[Path, ...] = ()) -> None:
     if platform.system() != "Darwin":
         raise ExecutorError("the gateway requires macOS sandbox-exec")
     worktree = worktree.resolve()
@@ -88,6 +89,7 @@ def write_sandbox_profile(path: Path, worktree: Path, runtime_dir: Path,
     read_paths.update(Path(value).resolve() for value in read_allowlist)
     read_paths.update({worktree, runtime_dir})
     write_paths = {worktree, runtime_dir}
+    write_paths.update(Path(value).resolve() for value in write_allowlist)
     lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)",
              "(allow mach-lookup)", "(allow file-read-metadata)",
              '(allow file-read-data (literal "/"))']
@@ -273,19 +275,144 @@ class QoderExecutor:
 
 
 class CodexExecutor:
-    """Run Codex CLI in the gateway worktree with a per-run home and filtered API key."""
+    """Run Codex with the user ChatGPT login, isolated from model-run commands."""
 
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
 
-    def _api_key(self) -> str:
-        value = os.environ.get("CODEX_API_KEY", "").strip()
-        if not value:
+    def _source_codex_home(self) -> Path:
+        configured = os.environ.get("CODEX_HOME")
+        home = Path(configured).expanduser() if configured else Path.home() / ".codex"
+        return home.resolve()
+
+    def _source_auth_file(self) -> Path:
+        auth_file = self._source_codex_home() / "auth.json"
+        try:
+            metadata = auth_file.lstat()
+        except OSError as error:
             raise ExecutorError(
-                "CODEX_API_KEY is required for non-interactive Codex execution; "
-                "the gateway does not expose a user's ~/.codex credential directory to the agent"
+                "personal Codex file authentication was not found; set "
+                "cli_auth_credentials_store = \"file\" in ~/.codex/config.toml, "
+                "then sign in with ChatGPT using codex login"
+            ) from error
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise ExecutorError("Codex auth.json must be a regular, non-symlink file")
+        if metadata.st_mode & 0o077:
+            raise ExecutorError("Codex auth.json permissions are too broad; run chmod 600 on the file")
+        return auth_file
+
+    @staticmethod
+    def _read_private_file(path: Path, *, max_bytes: int = 1024 * 1024) -> bytes:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                raise ExecutorError(f"{path.name} must be a private regular file")
+            chunks: list[bytes] = []
+            size = 0
+            while True:
+                block = os.read(fd, min(65536, max_bytes + 1 - size))
+                if not block:
+                    break
+                size += len(block)
+                if size > max_bytes:
+                    raise ExecutorError(f"{path.name} exceeds the credential size limit")
+                chunks.append(block)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _write_private_file(path: Path, content: bytes, *, exclusive: bool) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+        flags |= os.O_EXCL if exclusive else os.O_TRUNC
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(content)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _prepare_codex_home(self, runtime_dir: Path) -> tuple[Path, Path, str]:
+        source_auth = self._source_auth_file()
+        source_bytes = self._read_private_file(source_auth)
+        source_sha = hashlib.sha256(source_bytes).hexdigest()
+        codex_home = runtime_dir / "codex-home"
+        codex_home.mkdir(mode=0o700)
+        os.chmod(codex_home, 0o700)
+        self._write_private_file(codex_home / "auth.json", source_bytes, exclusive=True)
+        config_text = (
+            'cli_auth_credentials_store = "file"\n'
+            'approval_policy = "never"\n'
+            'default_permissions = "gateway-workspace"\n'
+            "\n"
+            "[shell_environment_policy]\n"
+            "ignore_default_excludes = false\n"
+            "exclude = [\n"
+            '  "CODEX_HOME",\n'
+            '  "CODEX_API_KEY",\n'
+            '  "OPENAI_API_KEY",\n'
+            '  "QODER_PERSONAL_ACCESS_TOKEN",\n'
+            '  "GH_TOKEN",\n'
+            '  "GITHUB_TOKEN",\n'
+            "]\n"
+            "\n"
+            "[permissions.gateway-workspace]\n"
+            'extends = ":workspace"\n'
+            "\n"
+            "[permissions.gateway-workspace.filesystem]\n"
+            '":root" = "deny"\n'
+            '":minimal" = "read"\n'
+        )
+        self._write_private_file(codex_home / "config.toml", config_text.encode("utf-8"), exclusive=True)
+        return codex_home, source_auth, source_sha
+
+    def _sync_refreshed_auth(self, source_auth: Path, run_auth: Path, original_sha: str) -> None:
+        refreshed = self._read_private_file(run_auth)
+        refreshed_sha = hashlib.sha256(refreshed).hexdigest()
+        if refreshed_sha == original_sha:
+            return
+        current = self._read_private_file(source_auth)
+        if hashlib.sha256(current).hexdigest() != original_sha:
+            raise ExecutorError(
+                "personal Codex credentials changed concurrently; refreshed auth was not written back"
             )
-        return value
+        temporary = source_auth.with_name(f".auth.json.gateway-{uuid.uuid4().hex}.tmp")
+        try:
+            self._write_private_file(temporary, refreshed, exclusive=True)
+            current = self._read_private_file(source_auth)
+            if hashlib.sha256(current).hexdigest() != original_sha:
+                raise ExecutorError(
+                    "personal Codex credentials changed concurrently; refreshed auth was not written back"
+                )
+            os.replace(temporary, source_auth)
+            directory_fd = os.open(source_auth.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _login_status(self, executable: Path, codex_home: Path) -> None:
+        environment = _clean_environment(codex_home.parent, "codex-login-probe")
+        environment["CODEX_HOME"] = str(codex_home)
+        status = subprocess.run(
+            [str(executable), "login", "status"],
+            capture_output=True, text=True, timeout=30, env=environment,
+        )
+        if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
+            raise ExecutorError(
+                "Codex must be logged in with the personal ChatGPT account; "
+                "API-key-only or unavailable authentication is not accepted by this gateway"
+            )
 
     def preflight(self) -> None:
         executable = self.config.executor.binary
@@ -294,42 +421,33 @@ class CodexExecutor:
         version = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=30)
         if version.returncode != 0:
             raise ExecutorError(version.stderr.strip() or "Codex CLI version check failed")
-        self._api_key()
+        source_auth = self._source_auth_file()
+        self._login_status(executable.resolve(), self._source_codex_home())
+        del source_auth
 
     def run(self, task: Task, worktree: Path, runtime_dir: Path,
             profile: Path) -> CommandResult:
         output_path = runtime_dir / "executor-output.jsonl"
         error_path = runtime_dir / "executor-stderr.log"
         binary = self.config.executor.binary.resolve()
-        codex_home = runtime_dir / "codex-home"
-        codex_home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        config_text = (
-            "[shell_environment_policy]\n"
-            "ignore_default_excludes = false\n"
-            "exclude = [\n"
-            '  "CODEX_API_KEY",\n'
-            '  "OPENAI_API_KEY",\n'
-            '  "QODER_PERSONAL_ACCESS_TOKEN",\n'
-            '  "GH_TOKEN",\n'
-            '  "GITHUB_TOKEN",\n'
-            "]\n"
-        )
-        (codex_home / "config.toml").write_text(config_text, encoding="utf-8")
-        read_allowlist = self.config.executor.read_allowlist + (binary.parent,)
+        codex_home, source_auth, original_sha = self._prepare_codex_home(runtime_dir)
+        self._login_status(binary, codex_home)
+
+        read_allowlist = self.config.executor.read_allowlist + (binary.parent, codex_home)
         write_sandbox_profile(
-            profile, worktree, runtime_dir, read_allowlist, allow_network=True
+            profile, worktree, runtime_dir, read_allowlist, allow_network=True,
+            write_allowlist=(codex_home,),
         )
         command = [
             "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
-            "--json", "--cd", str(worktree), "--sandbox", "workspace-write",
-            "--ephemeral", "-",
+            "--json", "--cd", str(worktree), "--ephemeral", "--strict-config",
+            "--ask-for-approval", "never", "-",
         ]
         (profile.parent / "executor-command.json").write_text(
             json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         environment = _clean_environment(runtime_dir, "codex")
         environment["CODEX_HOME"] = str(codex_home)
-        environment["CODEX_API_KEY"] = self._api_key()
         prompt = _task_prompt(
             task,
             "Work only in the supplied Git worktree. Make changes only inside that worktree. "
@@ -337,6 +455,7 @@ class CodexExecutor:
             "request, migrate a database, or modify .git. Follow the acceptance criteria and summarize "
             "the changed files and checks.",
         )
+        result = CommandResult(1)
         with output_path.open("wb") as output, error_path.open("wb") as error:
             try:
                 completed = subprocess.run(
@@ -345,10 +464,17 @@ class CodexExecutor:
                 )
                 if completed.returncode != 0 and error_path.stat().st_size == 0:
                     error.write(f"Codex exited with code {completed.returncode} without stderr\n".encode())
-                return CommandResult(completed.returncode)
+                result = CommandResult(completed.returncode)
             except subprocess.TimeoutExpired:
                 error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
-                return CommandResult(124, timed_out=True)
+                result = CommandResult(124, timed_out=True)
+            finally:
+                try:
+                    self._sync_refreshed_auth(source_auth, codex_home / "auth.json", original_sha)
+                except Exception:
+                    error.write(b"\nGateway could not safely persist refreshed personal Codex authentication.\n")
+                    result = CommandResult(1, timed_out=result.timed_out)
+        return result
 
 CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
 
