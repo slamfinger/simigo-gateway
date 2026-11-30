@@ -76,6 +76,16 @@ class GitHub:
     def doctor(self) -> None:
         self._run(["auth", "status"])
 
+    def last_body_editor(self, issue_number: int, fallback_author: str) -> str:
+        raw = self._run([
+            "api", "--paginate",
+            f"repos/{self.repository}/issues/{issue_number}/timeline",
+            "-H", "Accept: application/vnd.github+json",
+            "--jq", '.[] | select(.event == "edited" and .changes.body? != null) | .actor.login',
+        ])
+        editors = [line.strip() for line in raw.splitlines() if line.strip()]
+        return editors[-1] if editors else fallback_author
+
     def open_tasks(self, label: str) -> list[Issue]:
         raw = self._run([
             "issue", "list", "--repo", self.repository, "--label", label,
