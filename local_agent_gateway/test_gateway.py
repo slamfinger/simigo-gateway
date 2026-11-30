@@ -523,8 +523,11 @@ class RunnerTests(GatewayTestCase):
             command for command, _ in reversed(calls)
             if command[0] == "/usr/bin/sandbox-exec"
         )
-        self.assertIn("resume", second_command)
-        self.assertIn("thread-123", second_command)
+        resume_index = second_command.index("resume")
+        self.assertEqual(str(worktree), second_command[second_command.index("--cd") + 1])
+        self.assertLess(second_command.index("--cd"), resume_index)
+        self.assertEqual("thread-123", second_command[resume_index + 1])
+        self.assertEqual("-", second_command[-1])
         self.assertNotIn("--ephemeral", second_command)
         self.assertEqual("thread-123", result2.session_id)
         self.assertEqual(0, result2.exit_code)

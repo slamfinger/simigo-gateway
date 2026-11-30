@@ -459,13 +459,15 @@ class CodexExecutor:
         )
         command = [
             "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
+            "--json", "--cd", str(worktree), "--strict-config",
+            "--ask-for-approval", "never",
         ]
         if task.codex_session_id:
-            command.extend(["resume", task.codex_session_id])
-        command.extend([
-            "--json", "--cd", str(worktree), "--strict-config",
-            "--ask-for-approval", "never", "-",
-        ])
+            # --cd is an exec-level option rather than a global flag, so keep it
+            # before the resume subcommand; the prompt remains the final stdin argument.
+            command.extend(["resume", task.codex_session_id, "-"])
+        else:
+            command.append("-")
         (profile.parent / "executor-command.json").write_text(
             json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
