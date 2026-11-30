@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .model import GatewayConfig, MANDATORY_FORBIDDEN, ProjectConfig, Task, forbidden_path, normalize_repo_path
+from .model import GatewayConfig, ProjectConfig, Task, forbidden_path, normalize_repo_path
 
 
 MAX_UNTRACKED_BYTES = 50 * 1024 * 1024
