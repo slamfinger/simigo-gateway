@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
+from dataclasses import replace
 import sys
 import tempfile
 import unittest
@@ -112,7 +114,8 @@ class GatewayTestCase(unittest.TestCase):
         self.config_path = self.root / "config.json"
         self.write_config()
 
-    def write_config(self, *, checks=None, include_diff=False, information_space=None) -> None:
+    def write_config(self, *, checks=None, include_diff=False, information_space=None,
+                     executor_kind="qoder") -> None:
         self.config_path.write_text(json.dumps({
             "github_repo": "example/private-queue",
             "github_label": "agent-task",
@@ -137,7 +140,7 @@ class GatewayTestCase(unittest.TestCase):
                 }
             },
             "executor": {
-                "kind": "qoder",
+                "kind": executor_kind,
                 "binary": "/usr/bin/true",
                 "config_dir": str(self.root / "qoder-config"),
                 "read_allowlist": ["/System", "/usr", "/Library", "/Applications"],
@@ -145,7 +148,8 @@ class GatewayTestCase(unittest.TestCase):
         }), encoding="utf-8")
         self.config = load_config(self.config_path)
 
-    def task(self, *, mode="analyze", checks=None, task_id="test-task", is_query=None):
+    def task(self, *, mode="analyze", checks=None, task_id="test-task", is_query=None,
+             continue_from=None):
         payload = {
             "task_id": task_id,
             "project": "simigo",
@@ -156,6 +160,8 @@ class GatewayTestCase(unittest.TestCase):
         }
         if is_query is not None:
             payload["is_query"] = is_query
+        if continue_from is not None:
+            payload["continue_from"] = continue_from
         body = "<!-- local-agent-task:v1\n" + json.dumps(payload) + "\n-->\nDo the task."
         return parse_task(body, self.config)
 
@@ -315,6 +321,42 @@ class StoreTests(GatewayTestCase):
         self.assertFalse(store.claim_rejection(2, "one", "bad task"))
         self.assertTrue(store.claim_rejection(2, "two", "still bad"))
 
+    def test_additive_schema_migration_adds_persisted_codex_session_fields(self) -> None:
+        state = self.root / "old-state"
+        state.mkdir()
+        connection = sqlite3.connect(state / "gateway.sqlite3")
+        connection.execute(
+            """
+            CREATE TABLE runs (
+                task_id TEXT PRIMARY KEY,
+                issue_number INTEGER NOT NULL UNIQUE,
+                payload_sha256 TEXT NOT NULL,
+                project TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                base_commit TEXT,
+                worktree_path TEXT,
+                evidence_dir TEXT,
+                archive_path TEXT,
+                archive_sha256 TEXT,
+                error TEXT,
+                comment_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                reported_at TEXT
+            )
+            """
+        )
+        connection.commit()
+        connection.close()
+        store = Store(state)
+        self.addCleanup(store.close)
+        columns = {
+            row["name"] for row in store.connection.execute("PRAGMA table_info(runs)")
+        }
+        self.assertTrue({"codex_session_id", "worktree_key", "continued_from"} <= columns)
+
 
 class RunnerTests(GatewayTestCase):
     def test_analyze_without_changes_succeeds(self) -> None:
@@ -415,6 +457,9 @@ class RunnerTests(GatewayTestCase):
             if command[-2:] == ["login", "status"]:
                 return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\n", "")
             if command[0] == "/usr/bin/sandbox-exec":
+                kwargs["stdout"].write(
+                    b'{"type":"thread.started","thread_id":"thread-123"}\\n'
+                )
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
 
@@ -454,6 +499,8 @@ class RunnerTests(GatewayTestCase):
         self.assertNotIn('":root"', codex_config)
         self.assertIn("Acceptance criteria:", kwargs["input"])
         self.assertIn("Task is complete", kwargs["input"])
+        self.assertNotIn("--ephemeral", command)
+        self.assertEqual("thread-123", result.session_id)
         outer_profile = profile.read_text(encoding="utf-8")
         self.assertIn(str(permanent_home), outer_profile)
 
@@ -463,10 +510,24 @@ class RunnerTests(GatewayTestCase):
         runtime2.mkdir()
         profile2 = self.root / "evidence-2" / "executor.sb"
         profile2.parent.mkdir()
+        second_task = replace(
+            self.task(task_id="second-task"),
+            codex_session_id="thread-123",
+            worktree_key="test-task",
+            continue_from="test-task",
+        )
         with patch.dict(os.environ, {"CODEX_HOME": str(source_home)}, clear=False):
             with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
                 with patch("local_agent_gateway.runner.subprocess.run", side_effect=fake_run):
-                    result2 = executor.run(self.task(task_id="second-task"), worktree, runtime2, profile2)
+                    result2 = executor.run(second_task, worktree, runtime2, profile2)
+        second_command = next(
+            command for command, _ in reversed(calls)
+            if command[0] == "/usr/bin/sandbox-exec"
+        )
+        self.assertIn("resume", second_command)
+        self.assertIn("thread-123", second_command)
+        self.assertNotIn("--ephemeral", second_command)
+        self.assertEqual("thread-123", result2.session_id)
         self.assertEqual(0, result2.exit_code)
         self.assertEqual('{"session":"refreshed-by-codex"}\n', permanent_auth.read_text(encoding="utf-8"))
 
@@ -578,6 +639,45 @@ class RunnerTests(GatewayTestCase):
         self.assertIn('(allow file-write* (literal "/dev/null"))', text)
         self.assertIn("(deny file-write*", text)
         self.assertIn(".git", text)
+
+
+
+    def test_codex_continuation_reuses_only_registered_worktree_from_same_repository(self) -> None:
+        self.write_config(executor_kind="codex")
+        worktree = self.config.worktree_root / "parent-task"
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        self.repo.run("worktree", "add", "--detach", str(worktree), "HEAD")
+        task = replace(
+            self.task(mode="implement", task_id="followup", checks=[]),
+            continue_from="parent-task",
+            codex_session_id="thread-parent",
+            worktree_key="parent-task",
+        )
+        result, executor = self.run_task(task)
+        self.assertEqual("succeeded", result["status"], result.get("error"))
+        self.assertEqual(str(worktree), result["worktree_path"])
+        self.assertEqual("parent-task", result["worktree_key"])
+        self.assertEqual("thread-parent", result["codex_session_id"])
+        self.assertEqual(1, executor.calls)
+
+    def test_codex_continuation_rejects_worktree_from_another_repository(self) -> None:
+        self.write_config(executor_kind="codex")
+        foreign = Repo(self.root / "foreign")
+        worktree = self.config.worktree_root / "foreign-parent"
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        foreign.run("worktree", "add", "--detach", str(worktree), "HEAD")
+        task = replace(
+            self.task(mode="implement", task_id="followup", checks=[]),
+            continue_from="foreign-parent",
+            codex_session_id="thread-foreign",
+            worktree_key="foreign-parent",
+        )
+        result, executor = self.run_task(task)
+        self.assertEqual("failed", result["status"])
+        self.assertIn("different source repository", result.get("error", ""))
+        self.assertEqual(0, executor.calls)
+
+
 
 
 class ServiceTests(GatewayTestCase):
@@ -735,6 +835,101 @@ class ServiceTests(GatewayTestCase):
         self.assertEqual("blocked", store.get("test-task")["status"])
         report = "\\n".join(body for _, body in github.comments)
         self.assertIn("Required SimiGo IS retrieval failed", report)
+
+
+    def test_continue_from_resumes_parent_codex_session_and_worktree(self) -> None:
+        self.write_config(executor_kind="codex")
+        worktree = self.config.worktree_root / "parent-task"
+        worktree.mkdir(parents=True)
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        store.claim(20, "parent-task", "parent-payload", "simigo", "implement")
+        store.set_running("parent-task")
+        store.finish(
+            "parent-task", "succeeded",
+            worktree_path=str(worktree),
+            worktree_key="parent-task",
+            codex_session_id="thread-parent-123",
+        )
+        task = self.task(
+            task_id="followup-task", mode="implement", checks=[],
+            continue_from="parent-task",
+        )
+        issue = Issue(
+            23, "continue Codex session", task.body,
+            "trusted-user", frozenset({"agent-task"}), "https://example.invalid/23",
+        )
+        github = FakeGitHub([issue])
+
+        class CapturingRunner:
+            def __init__(self):
+                self.calls = 0
+                self.task = None
+
+            def run(self, task):
+                self.calls += 1
+                self.task = task
+                evidence = self.root / "evidence" / "continuation"
+                evidence.mkdir(parents=True, exist_ok=True)
+                return {
+                    "task_id": task.task_id,
+                    "project": task.project,
+                    "mode": task.mode,
+                    "status": "succeeded",
+                    "worktree_path": str(worktree),
+                    "worktree_key": task.worktree_key,
+                    "continued_from": task.continue_from,
+                    "codex_session_id": task.codex_session_id,
+                    "evidence_dir": str(evidence),
+                    "changed_paths": [],
+                    "checks": [],
+                }
+
+        runner = CapturingRunner()
+        runner.root = self.root
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("succeeded", service.process_issue(issue))
+        self.assertEqual(1, runner.calls)
+        self.assertEqual("thread-parent-123", runner.task.codex_session_id)
+        self.assertEqual("parent-task", runner.task.worktree_key)
+        saved = store.get("followup-task")
+        self.assertEqual("thread-parent-123", saved["codex_session_id"])
+        self.assertEqual("parent-task", saved["worktree_key"])
+        self.assertEqual("parent-task", saved["continued_from"])
+
+    def test_continue_from_rejects_cross_mode_and_non_codex_sessions(self) -> None:
+        self.write_config(executor_kind="codex")
+        worktree = self.config.worktree_root / "parent-task"
+        worktree.mkdir(parents=True)
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        store.claim(20, "parent-task", "parent-payload", "simigo", "implement")
+        store.set_running("parent-task")
+        store.finish(
+            "parent-task", "succeeded", worktree_path=str(worktree),
+            worktree_key="parent-task", codex_session_id="thread-parent-123",
+        )
+        task = self.task(task_id="cross-mode", mode="analyze", checks=[], continue_from="parent-task")
+        issue = Issue(
+            24, "cross mode", task.body, "trusted-user",
+            frozenset({"agent-task"}), "https://example.invalid/24",
+        )
+        github = FakeGitHub([issue])
+
+        class NeverRun:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, task):
+                self.calls += 1
+                raise AssertionError("invalid continuation must not launch a worker")
+
+        runner = NeverRun()
+        service = Service(self.config, github=github, runner=runner, store=store)
+        self.assertEqual("blocked", service.process_issue(issue))
+        self.assertEqual(0, runner.calls)
+        report = "\\n".join(body for _, body in github.comments)
+        self.assertIn("continuation must preserve the original task mode", report)
 
     def test_invalid_issue_is_blocked_and_reported_once(self) -> None:
         issue = Issue(3, "bad", "not a task", "trusted-user", frozenset({"agent-task"}), "url")
