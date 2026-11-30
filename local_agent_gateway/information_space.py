@@ -157,7 +157,7 @@ class InformationSpaceClient:
         )
         no_match = "No matching historical research fragments were returned."
         budget = self.config.max_chars - len(ending) - 2
-        used = sum(len(part) for part in parts) + 2
+        used = sum(len(part) for part in parts) + 2 * (len(parts) - 1)
 
         brief = response.get("brief")
         if isinstance(brief, dict):

@@ -12,7 +12,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from local_agent_gateway.github import Issue, redact, render_comments
-from local_agent_gateway.information_space import InformationSpaceClient, InformationSpaceError
+from local_agent_gateway.information_space import (
+    InformationSpaceClient,
+    InformationSpaceError,
+    InformationSpaceResult,
+)
 from local_agent_gateway.model import (
     ConfigError,
     InformationSpaceConfig,
@@ -630,6 +634,104 @@ class ServiceTests(GatewayTestCase):
         self.assertEqual(1, runner.executor.calls)
         self.assertGreater(len(github.comments), 1)
         self.assertEqual([], store.pending_comments("test-task"))
+
+
+    def test_successful_is_retrieval_is_injected_into_executor_task_and_reported(self) -> None:
+        self.write_config(information_space={
+            "enabled": True,
+            "base_url": "http://127.0.0.1:9123",
+            "required": True,
+        })
+        issue = Issue(
+            21, "IS-aware task", self.task(is_query="prior SimiGo digest experiment").body,
+            "trusted-user", frozenset({"agent-task"}), "https://example.invalid/21",
+        )
+        github = FakeGitHub([issue])
+
+        class CapturingRunner:
+            def __init__(self, evidence_dir):
+                self.calls = 0
+                self.task = None
+                self.evidence_dir = evidence_dir
+
+            def run(self, task):
+                self.calls += 1
+                self.task = task
+                self.evidence_dir.mkdir(parents=True, exist_ok=True)
+                return {
+                    "task_id": task.task_id,
+                    "project": task.project,
+                    "mode": task.mode,
+                    "status": "succeeded",
+                    "evidence_dir": str(self.evidence_dir),
+                    "changed_paths": [],
+                    "checks": [],
+                }
+
+        class FakeIS:
+            def search(self, task):
+                self.task = task
+                return InformationSpaceResult(
+                    query=task.is_query or "",
+                    demand_id="demand-21",
+                    retrieval_settlement_id="retrieval-21",
+                    reused=True,
+                    item_count=2,
+                    prompt_context="Historical SimiGo result: verified branch evidence.",
+                )
+
+        runner = CapturingRunner(self.root / "evidence" / "is-success")
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(
+            self.config, github=github, runner=runner, store=store,
+            information_space=FakeIS(),
+        )
+
+        self.assertEqual("succeeded", service.process_issue(issue))
+        self.assertEqual("prior SimiGo digest experiment", runner.task.is_query)
+        self.assertIn("verified branch evidence", runner.task.research_context)
+        report = "\\n".join(body for _, body in github.comments)
+        self.assertIn("demand-21", report)
+        self.assertIn("retrieval-21", report)
+        self.assertEqual("succeeded", store.get("test-task")["status"])
+
+    def test_required_is_failure_blocks_before_executor_start(self) -> None:
+        self.write_config(information_space={
+            "enabled": True,
+            "base_url": "http://127.0.0.1:9123",
+            "required": True,
+        })
+        issue = Issue(
+            22, "IS required task", TASK_BODY,
+            "trusted-user", frozenset({"agent-task"}), "https://example.invalid/22",
+        )
+        github = FakeGitHub([issue])
+
+        class NeverRun:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, task):
+                self.calls += 1
+                raise AssertionError("executor must not start when required IS is unavailable")
+
+        class FailedIS:
+            def search(self, task):
+                raise RuntimeError("IS offline")
+
+        runner = NeverRun()
+        store = Store(self.root / "service-state")
+        self.addCleanup(store.close)
+        service = Service(
+            self.config, github=github, runner=runner, store=store,
+            information_space=FailedIS(),
+        )
+
+        self.assertEqual("blocked", service.process_issue(issue))
+        self.assertEqual(0, runner.calls)
+        self.assertEqual("blocked", store.get("test-task")["status"])
+        self.assertIn("Required SimiGo IS retrieval failed", github.comments[0][1])
 
     def test_invalid_issue_is_blocked_and_reported_once(self) -> None:
         issue = Issue(3, "bad", "not a task", "trusted-user", frozenset({"agent-task"}), "url")
