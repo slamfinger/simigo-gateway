@@ -178,7 +178,7 @@ def render_comments(result: dict[str, Any], config: Any, issue_url: str) -> list
             f"- Fragments supplied: {information_space.get('item_count', 0)}"
         )
     if result.get("error"):
-        comments.append(f"### Error\n\n```text\n{redact(str(result['error']))}\n```
+        comments.append(f"### Error\n\n```text\n{redact(str(result['error']))}\n```")
     changed = result.get("changed_paths", [])
     if changed:
         comments.append("### Changed paths\n\n```text\n" + redact("\n".join(changed)) + "\n```")
