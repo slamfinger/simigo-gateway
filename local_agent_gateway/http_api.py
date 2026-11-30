@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .github import redact
-from .model import GatewayConfig, TaskError, parse_task
+from .model import GatewayConfig, TASK_MARKER, TaskError, parse_task
 from .store import Store
 from .task_slots import TaskSlot, TaskSlotClient, TaskSlotError
 
@@ -101,7 +101,8 @@ class GatewayRESTAPI:
         if include_note:
             result["note"] = redact(slot.note)[: self.config.task_slots.max_note_chars]
         else:
-            result["note_preview"] = redact(" ".join(slot.note.split()))[:240]
+            preview = TASK_MARKER.sub("[task metadata omitted from list preview]", slot.note)
+            result["note_preview"] = redact(" ".join(preview.split()))[:240]
         return result
 
     def _execution_public(self, row: dict[str, Any]) -> dict[str, Any]:
