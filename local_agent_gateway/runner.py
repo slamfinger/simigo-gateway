@@ -330,9 +330,17 @@ class CodexExecutor:
     def _prepare_codex_home(self) -> Path:
         codex_home = self._codex_home()
         codex_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        home_metadata = codex_home.lstat()
+        if stat.S_ISLNK(home_metadata.st_mode) or not stat.S_ISDIR(home_metadata.st_mode):
+            raise ExecutorError("persistent gateway CODEX_HOME must be a real directory")
+        if hasattr(os, "getuid") and home_metadata.st_uid != os.getuid():
+            raise ExecutorError("persistent gateway CODEX_HOME must be owned by the gateway user")
         os.chmod(codex_home, 0o700)
+
         auth_file = codex_home / "auth.json"
-        if not auth_file.exists():
+        try:
+            auth_file.lstat()
+        except FileNotFoundError:
             source_home_value = os.environ.get("CODEX_HOME")
             source_home = (
                 Path(source_home_value).expanduser().resolve()
@@ -342,6 +350,9 @@ class CodexExecutor:
             if source_home != codex_home and source_auth.exists():
                 source_bytes = self._read_private_file(source_auth)
                 self._write_private_file(auth_file, source_bytes, exclusive=True)
+        else:
+            self._read_private_file(auth_file)
+
         config_file = codex_home / "config.toml"
         config_text = (
             'cli_auth_credentials_store = "file"\n'
@@ -364,10 +375,9 @@ class CodexExecutor:
             'extends = ":workspace"\n'
             "\n"
             "[permissions.gateway-workspace.filesystem]\n"
-            '":root" = "deny"\n'
-            '":minimal" = "read"\n'
+            f"{json.dumps(str(codex_home))} = \"deny\"\n"
         )
-        if config_file.exists():
+        if config_file.exists() or config_file.is_symlink():
             metadata = config_file.lstat()
             if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
                 raise ExecutorError("gateway Codex config must be a regular, non-symlink file")
@@ -377,18 +387,22 @@ class CodexExecutor:
         return codex_home
 
     def _login_status(self, executable: Path, codex_home: Path) -> None:
-        environment = _clean_environment(self.config.state_dir, "codex-probe")
-        environment["CODEX_HOME"] = str(codex_home)
-        status = subprocess.run(
-            [str(executable), "login", "status"],
-            capture_output=True, text=True, timeout=30, env=environment,
-        )
-        if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
-            raise ExecutorError(
-                "gateway Codex home is not logged in with your personal ChatGPT account. "
-                f"Sign in once with: CODEX_HOME={codex_home} {executable} login"
+        scratch = self.config.state_dir / f".codex-login-probe-{uuid.uuid4().hex}"
+        scratch.mkdir(parents=True, mode=0o700)
+        try:
+            environment = _clean_environment(scratch, "probe")
+            environment["CODEX_HOME"] = str(codex_home)
+            status = subprocess.run(
+                [str(executable), "login", "status"],
+                capture_output=True, text=True, timeout=30, env=environment,
             )
-
+            if status.returncode != 0 or "chatgpt" not in status.stdout.lower():
+                raise ExecutorError(
+                    "gateway Codex home is not logged in with your personal ChatGPT account. "
+                    f"Sign in once with: CODEX_HOME={codex_home} {executable} login"
+                )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     def preflight(self) -> None:
         executable = self.config.executor.binary
         if not executable.is_file() or not os.access(executable, os.X_OK):
