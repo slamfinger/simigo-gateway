@@ -429,15 +429,15 @@ class RunnerTests(GatewayTestCase):
         permanent_auth = permanent_home / "auth.json"
         self.assertTrue(permanent_auth.is_file())
         self.assertEqual('{"session":"personal-chatgpt-login"}\n', permanent_auth.read_text(encoding="utf-8"))
-        # _clean_environment creates an isolated HOME distinct from persistent CODEX_HOME.
-        self.assertTrue((runtime / "codex-home").is_dir())
-        self.assertEqual(str(runtime / "codex-home"), kwargs["env"]["HOME"])
-        self.assertNotEqual(kwargs["env"]["HOME"], kwargs["env"]["CODEX_HOME"])
         self.assertEqual(0o700, permanent_home.stat().st_mode & 0o777)
         self.assertEqual(0o600, permanent_auth.stat().st_mode & 0o777)
 
         exec_call = next((command, kwargs) for command, kwargs in calls if command[0] == "/usr/bin/sandbox-exec")
         command, kwargs = exec_call
+        # _clean_environment creates an isolated HOME distinct from persistent CODEX_HOME.
+        self.assertTrue((runtime / "codex-home").is_dir())
+        self.assertEqual(str(runtime / "codex-home"), kwargs["env"]["HOME"])
+        self.assertNotEqual(kwargs["env"]["HOME"], kwargs["env"]["CODEX_HOME"])
         self.assertIn("exec", command)
         self.assertIn("--json", command)
         self.assertIn("--ephemeral", command)
@@ -685,7 +685,12 @@ class ServiceTests(GatewayTestCase):
             information_space=FakeIS(),
         )
 
-        self.assertEqual("succeeded", service.process_issue(issue))
+        status = service.process_issue(issue)
+        self.assertEqual(
+            "succeeded",
+            status,
+            f"stored task: {store.get('test-task')}\\ncomments: {github.comments}",
+        )
         self.assertEqual("prior SimiGo digest experiment", executor.captured_task.is_query)
         self.assertIn("verified branch evidence", executor.captured_task.research_context)
         report = "\\n".join(body for _, body in github.comments)
