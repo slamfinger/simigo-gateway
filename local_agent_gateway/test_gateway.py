@@ -291,13 +291,13 @@ class RunnerTests(GatewayTestCase):
 
     def test_codex_executor_uses_ephemeral_workspace_sandbox_and_filters_api_key(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-        codex_binary = self.root / "codex"
-        codex_binary.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
-        codex_binary.chmod(0o700)
+        codex_binary = Path("/usr/bin/true")
         raw["executor"]["kind"] = "codex"
         raw["executor"]["binary"] = str(codex_binary)
         self.config_path.write_text(json.dumps(raw), encoding="utf-8")
         config = load_config(self.config_path)
+        runner = Runner(config)
+        self.assertIsInstance(runner.executor, CodexExecutor)
         executor = CodexExecutor(config)
         worktree = self.root / "worktree"
         worktree.mkdir()
@@ -305,7 +305,7 @@ class RunnerTests(GatewayTestCase):
         runtime.mkdir()
         profile = self.root / "evidence" / "executor.sb"
         profile.parent.mkdir()
-        completed = subprocess.CompletedProcess([str(codex_binary), "--version"], 0, "codex 1\\n", "")
+        completed = subprocess.CompletedProcess([str(codex_binary), "--version"], 0, "codex 1", "")
         with patch.dict(os.environ, {"CODEX_API_KEY": "test-secret-key"}, clear=False):
             with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
                 with patch("local_agent_gateway.runner.subprocess.run", return_value=completed) as run:
