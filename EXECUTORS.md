@@ -8,28 +8,37 @@ Keep `executor.kind` set to `qoder` and set `QODER_PERSONAL_ACCESS_TOKEN` in the
 
 The gateway intentionally fails closed when the PAT environment variable is absent. It does not fall back to reading an interactive login directory because that directory contains authentication state.
 
-## Codex — personal ChatGPT login
+## Codex — persistent personal ChatGPT login
 
-Set `executor.kind` to `codex` and `executor.binary` to the absolute path of the Codex CLI. **Do not set `CODEX_API_KEY`.** The executor reuses the existing ChatGPT login from the Codex CLI's file-based credential cache.
+Set `executor.kind` to `codex` and `executor.binary` to the absolute path of the Codex CLI. **Do not set `CODEX_API_KEY`.** Codex runs with your personal ChatGPT login, not API-key authentication or API billing.
 
-By default, the source login is read from `~/.codex/auth.json`. To use another Codex home, set `CODEX_HOME` in the gateway service environment. The source `auth.json` must be a regular file with private permissions (no group/other access; typically `0600`). The gateway runs `codex login status` and requires the status to say `Logged in using ChatGPT`; API-key-only authentication is rejected.
+The gateway maintains one permanent, gateway-owned Codex home at:
 
-If the current Codex login uses the OS keyring rather than file storage, switch the Codex CLI credential store to `file` and sign in once with the same personal ChatGPT account:
-
-```toml
-# ~/.codex/config.toml
-cli_auth_credentials_store = "file"
+```text
+<state_dir>/codex-home/
+  auth.json
+  config.toml
 ```
 
-Then run `codex login` and complete the normal ChatGPT browser sign-in. This does not switch to API billing; it keeps the same personal ChatGPT account login.
+The directory is created with mode `0700`; the authentication file and config are mode `0600`. On first use, if the current `CODEX_HOME/auth.json` (or `~/.codex/auth.json`) exists and is private, the gateway imports it once into the permanent gateway home. Later runs reuse and refresh the same permanent file. It is not copied into a per-task directory, removed after a task, or written to task evidence.
+
+If the personal Codex login is currently stored only in macOS Keychain (so there is no file-based `auth.json` to import), sign in once directly into the gateway-owned home. The gateway reports the exact path; the command is:
+
+```sh
+CODEX_HOME="<state_dir>/codex-home" codex login
+```
+
+Complete the normal ChatGPT browser sign-in. The gateway then verifies `codex login status` and requires the status to identify ChatGPT login. Codex's file credential store refreshes ChatGPT tokens during use, and the permanent cache survives gateway restarts.
+
+## Isolation and execution
 
 For each task the gateway:
-1. Copies only `auth.json` into a private per-run `CODEX_HOME` (mode `0700` directory, mode `0600` file) and writes a minimal temporary `config.toml`.
-2. Uses Codex's named permission profile API. The `gateway-workspace` profile extends `:workspace`, denies `:root`, and allows only `:minimal` system reads plus the task workspace and temporary directory. Thus the Codex parent process can read its temporary login cache, while model-generated tool commands cannot read that cache or other host files.
-3. Runs the non-interactive CLI with JSONL output, stdin prompt, and `--ephemeral`.
-4. Copies a refreshed auth cache back only when the original source file has not changed concurrently (compare-and-swap). If another Codex process changed it, the gateway refuses to overwrite that newer login state.
+1. Uses the same permanent `CODEX_HOME` and `auth.json`. The only per-task state is the normal ephemeral Codex conversation and task evidence.
+2. Uses Codex's named permission profile API. The profile extends `:workspace` and explicitly denies the absolute path of the persistent gateway Codex home to model-generated tool commands. The trusted Codex parent process can read and refresh its credential file; commands it launches cannot read that directory.
+3. Runs the non-interactive CLI with JSONL output, stdin prompt, `--ephemeral`, and `--strict-config`. The gateway's outer macOS sandbox also limits reads/writes to the task worktree, runtime evidence, system paths, and the persistent Codex home needed by the parent process.
+4. Excludes credential-related environment variables from commands spawned by Codex and disables MCP servers in the executor's private Codex config.
 
-This requires a Codex CLI version that supports named permission profiles (`default_permissions` and `[permissions]`). The generated config uses `--strict-config` and fails closed if the installed CLI does not recognize the profile. The macOS outer gateway sandbox grants the Codex parent access to the per-run home; Codex's own nested permission profile denies the home to model-generated commands. Run the real sandbox read-denial smoke test on the target Mac before enabling unattended tasks.
+This requires a Codex CLI version that supports named permission profiles and `--strict-config`. The gateway fails closed if the installed CLI cannot load its generated permission profile. Run the real sandbox read-denial smoke test on the target Mac before enabling unattended tasks.
 
 ## Switching executors
 
@@ -46,12 +55,13 @@ Change only `executor.kind` and `executor.binary` in the local gateway config. F
 }
 ```
 
-The `config_dir` field remains accepted for configuration compatibility. Codex uses a private per-run `CODEX_HOME`; Qoder uses a private per-run `QODER_CONFIG_DIR`. Do not put credentials in repository config, Issue bodies, task prompts, or logs.
+The `config_dir` field remains accepted for configuration compatibility. Codex uses the permanent `<state_dir>/codex-home`; Qoder uses a private per-run `QODER_CONFIG_DIR`. Do not put credentials in repository config, Issue bodies, task prompts, or logs.
 
 ## Security notes
 
-- Treat the source `~/.codex/auth.json` as a password. Do not commit it, paste it into tickets, or expose it to agent tools.
-- The temporary Codex auth file is visible to the trusted Codex parent process only; the named Codex permission profile denies model-generated commands access to the filesystem root and therefore to that file.
-- The gateway never puts the personal Codex refresh/access token in the task prompt or shell environment. Codex is responsible for its normal ChatGPT session refresh.
+- Treat the permanent gateway `auth.json` as a password. Do not commit it, paste it into tickets, or expose it to agent tools.
+- Keep the gateway state directory private and backed up only through an encrypted, access-controlled mechanism. Losing the file requires signing into the gateway Codex home again.
+- The auth file is explicitly denied in Codex's model-tool permission profile; do not remove that deny rule.
+- The gateway never puts the personal Codex refresh/access token in the task prompt or shell environment. Codex manages the persistent ChatGPT session.
 - Do not put `QODER_PERSONAL_ACCESS_TOKEN` in repository config, Issue bodies, task prompts, or logs.
 - Predefined checks run with a separate clean environment and no network access.
