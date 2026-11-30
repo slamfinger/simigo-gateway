@@ -147,9 +147,33 @@ def _clean_environment(runtime_dir: Path, kind: str) -> dict[str, str]:
     return environment
 
 
+def _task_prompt(task: Task, instructions: str) -> str:
+    criteria = "\n".join(f"- {item}" for item in task.acceptance)
+    return (
+        f"{instructions}\n\n"
+        f"Acceptance criteria:\n{criteria}\n\n"
+        f"Task:\n{task.prompt}"
+    )
+
+
 class QoderExecutor:
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
+
+    def _token(self) -> str:
+        token = os.environ.get("QODER_PERSONAL_ACCESS_TOKEN", "").strip()
+        if not token:
+            raise ExecutorError(
+                "QODER_PERSONAL_ACCESS_TOKEN is required; use the Qoder PAT environment variable "
+                "instead of exposing a credential-bearing Qoder config directory to the agent"
+            )
+        return token
+
+    def _environment(self, runtime_dir: Path, config_dir: Path) -> dict[str, str]:
+        environment = _clean_environment(runtime_dir, "qoder")
+        environment["QODER_PERSONAL_ACCESS_TOKEN"] = self._token()
+        environment["QODER_CONFIG_DIR"] = str(config_dir)
+        return environment
 
     def preflight(self) -> None:
         executable = self.config.executor.binary
@@ -158,24 +182,29 @@ class QoderExecutor:
         version = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=30)
         if version.returncode != 0:
             raise ExecutorError(version.stderr.strip() or "Qoder CLI version check failed")
+        token = self._token()
+        probe_root = self.config.state_dir / "qoder-preflight"
+        probe_config = probe_root / "config"
+        probe_config.mkdir(parents=True, exist_ok=True, mode=0o700)
+        environment = _clean_environment(probe_root, "qoder-preflight")
+        environment["QODER_PERSONAL_ACCESS_TOKEN"] = token
+        environment["QODER_CONFIG_DIR"] = str(probe_config)
         status = subprocess.run(
-            [str(executable), "--config-dir", str(self.config.executor.config_dir), "status"],
-            capture_output=True, text=True, timeout=30,
+            [str(executable), "--config-dir", str(probe_config), "status"],
+            capture_output=True, text=True, timeout=30, env=environment,
         )
         if status.returncode != 0 or "not logged in" in status.stdout.lower():
-            raise ExecutorError(
-                f"Qoder CLI is not logged in; run {executable} --config-dir "
-                f"{self.config.executor.config_dir} login"
-            )
+            detail = status.stderr.strip() or status.stdout.strip() or "Qoder authentication check failed"
+            raise ExecutorError(detail)
 
     def run(self, task: Task, worktree: Path, runtime_dir: Path,
             profile: Path) -> CommandResult:
         output_path = runtime_dir / "executor-output.jsonl"
         error_path = runtime_dir / "executor-stderr.log"
         binary = self.config.executor.binary.resolve()
-        read_allowlist = self.config.executor.read_allowlist + (
-            binary.parent, self.config.executor.binary.parent, self.config.executor.config_dir,
-        )
+        config_dir = runtime_dir / "qoder-config"
+        config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        read_allowlist = self.config.executor.read_allowlist + (binary.parent,)
         write_sandbox_profile(
             profile, worktree, runtime_dir, read_allowlist, allow_network=True
         )
@@ -186,21 +215,20 @@ class QoderExecutor:
             "Implement only the requested task and leave a concise summary of changed files."
         )
         command = [
-            "/usr/bin/sandbox-exec", "-f", str(profile), str(self.config.executor.binary),
+            "/usr/bin/sandbox-exec", "-f", str(profile), str(binary),
             "-p", "--output-format", "stream-json", "--cwd", str(worktree),
-            "--config-dir", str(self.config.executor.config_dir),
+            "--config-dir", str(config_dir),
             "--permission-mode", "accept_edits", "--tools", "Read,Grep,Glob,Edit,Write",
             "--disallowed-tools", "Bash,Agent,WebFetch,WebSearch,mcp__*",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user",
             "--no-session-persistence", "--max-turns", str(task.max_turns),
             "--max-model-request-retries", "1", "--append-system-prompt", instructions,
-            "--", task.prompt,
+            "--", _task_prompt(task, instructions),
         ]
         (profile.parent / "executor-command.json").write_text(
             json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-        environment = _clean_environment(runtime_dir, "executor")
-        environment["QODER_CONFIG_DIR"] = str(self.config.executor.config_dir)
+        environment = self._environment(runtime_dir, config_dir)
         with output_path.open("wb") as output, error_path.open("wb") as error:
             try:
                 completed = subprocess.run(
@@ -215,6 +243,84 @@ class QoderExecutor:
                 return CommandResult(124, timed_out=True)
 
 
+class CodexExecutor:
+    """Run Codex CLI in the gateway worktree with a per-run home and filtered API key."""
+
+    def __init__(self, config: GatewayConfig) -> None:
+        self.config = config
+
+    def _api_key(self) -> str:
+        value = os.environ.get("CODEX_API_KEY", "").strip()
+        if not value:
+            raise ExecutorError(
+                "CODEX_API_KEY is required for non-interactive Codex execution; "
+                "the gateway does not expose a user's ~/.codex credential directory to the agent"
+            )
+        return value
+
+    def preflight(self) -> None:
+        executable = self.config.executor.binary
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ExecutorError(f"Codex CLI is not executable: {executable}")
+        version = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=30)
+        if version.returncode != 0:
+            raise ExecutorError(version.stderr.strip() or "Codex CLI version check failed")
+        self._api_key()
+
+    def run(self, task: Task, worktree: Path, runtime_dir: Path,
+            profile: Path) -> CommandResult:
+        output_path = runtime_dir / "executor-output.jsonl"
+        error_path = runtime_dir / "executor-stderr.log"
+        binary = self.config.executor.binary.resolve()
+        codex_home = runtime_dir / "codex-home"
+        codex_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config_text = (
+            "[shell_environment_policy]\n"
+            "ignore_default_excludes = false\n"
+            "exclude = [\n"
+            '  "CODEX_API_KEY",\n'
+            '  "OPENAI_API_KEY",\n'
+            '  "QODER_PERSONAL_ACCESS_TOKEN",\n'
+            '  "GH_TOKEN",\n'
+            '  "GITHUB_TOKEN",\n'
+            "]\n"
+        )
+        (codex_home / "config.toml").write_text(config_text, encoding="utf-8")
+        read_allowlist = self.config.executor.read_allowlist + (binary.parent,)
+        write_sandbox_profile(
+            profile, worktree, runtime_dir, read_allowlist, allow_network=True
+        )
+        command = [
+            "/usr/bin/sandbox-exec", "-f", str(profile), str(binary), "exec",
+            "--json", "--cd", str(worktree), "--sandbox", "workspace-write",
+            "--ephemeral", "-",
+        ]
+        (profile.parent / "executor-command.json").write_text(
+            json.dumps(command, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        environment = _clean_environment(runtime_dir, "codex")
+        environment["CODEX_HOME"] = str(codex_home)
+        environment["CODEX_API_KEY"] = self._api_key()
+        prompt = _task_prompt(
+            task,
+            "Work only in the supplied Git worktree. Make changes only inside that worktree. "
+            "Do not access credentials or unrelated user data. Do not commit, push, merge, open a pull "
+            "request, migrate a database, or modify .git. Follow the acceptance criteria and summarize "
+            "the changed files and checks.",
+        )
+        with output_path.open("wb") as output, error_path.open("wb") as error:
+            try:
+                completed = subprocess.run(
+                    command, input=prompt, text=True, stdout=output, stderr=error,
+                    timeout=self.config.task_timeout_seconds, env=environment, cwd=worktree,
+                )
+                if completed.returncode != 0 and error_path.stat().st_size == 0:
+                    error.write(f"Codex exited with code {completed.returncode} without stderr\n".encode())
+                return CommandResult(completed.returncode)
+            except subprocess.TimeoutExpired:
+                error.write(f"\nGateway timeout after {self.config.task_timeout_seconds} seconds.\n".encode())
+                return CommandResult(124, timed_out=True)
+
 CheckRunner = Callable[[ProjectConfig, str, tuple[str, ...], Path, Path, Path, int], CommandResult]
 
 
@@ -222,7 +328,14 @@ class Runner:
     def __init__(self, config: GatewayConfig, *, executor: Any | None = None,
                  check_runner: CheckRunner | None = None) -> None:
         self.config = config
-        self.executor = executor or QoderExecutor(config)
+        if executor is not None:
+            self.executor = executor
+        elif config.executor.kind == "qoder":
+            self.executor = QoderExecutor(config)
+        elif config.executor.kind == "codex":
+            self.executor = CodexExecutor(config)
+        else:
+            raise ExecutorError(f"unsupported executor kind: {config.executor.kind}")
         self.check_runner = check_runner or self._run_check
 
     def _run_check(self, project: ProjectConfig, name: str, argv: tuple[str, ...],
