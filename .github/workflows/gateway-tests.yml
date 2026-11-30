@@ -1,0 +1,30 @@
+name: gateway-tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - feat/codex-executor-hardening
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-tests:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify macOS sandbox support
+        run: |
+          test -x /usr/bin/sandbox-exec
+          python --version
+          git --version
+      - name: Run gateway regression suite
+        run: python -m unittest -v local_agent_gateway.test_gateway

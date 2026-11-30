@@ -1,7 +1,9 @@
 {
   "github_repo": "your-github-user/task-queue",
   "github_label": "agent-task",
-  "trusted_authors": ["your-github-login"],
+  "trusted_authors": [
+    "your-github-login"
+  ],
   "state_dir": "~/.local/state/local-agent-gateway",
   "worktree_root": "~/.local/state/local-agent-gateway/worktrees",
   "evidence_root": "~/.local/state/local-agent-gateway/evidence",
@@ -12,6 +14,15 @@
   "max_comment_chars": 50000,
   "max_comment_chunks": 3,
   "include_diff": false,
+  "information_space": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:PORT",
+    "required": false,
+    "timeout_seconds": 8,
+    "max_items": 8,
+    "max_chars": 12000,
+    "max_query_chars": 2000
+  },
   "projects": {
     "example": {
       "repository": "/absolute/path/to/an/authorized/project",
@@ -46,5 +57,20 @@
       "/opt/homebrew",
       "/Applications"
     ]
+  },
+  "task_slots": {
+    "enabled": false,
+    "database_path": "~/.simigo/simigo.sqlite3",
+    "sgo_binary": "~/.simigo/bin/sgo",
+    "session": "local-agent-gateway",
+    "lease_minutes": 180,
+    "command_timeout_seconds": 30,
+    "max_note_chars": 50000,
+    "max_tasks_per_poll": 1
+  },
+  "control_api": {
+    "enabled": false,
+    "port": 8765,
+    "max_request_bytes": 1000000
   }
 }
