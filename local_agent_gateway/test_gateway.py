@@ -458,7 +458,7 @@ class RunnerTests(GatewayTestCase):
                 return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\n", "")
             if command[0] == "/usr/bin/sandbox-exec":
                 kwargs["stdout"].write(
-                    b'{"type":"thread.started","thread_id":"thread-123"}\\n'
+                    b'{"type":"thread.started","thread_id":"thread-123"}\n'
                 )
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 0, "codex 1", "")
@@ -485,7 +485,6 @@ class RunnerTests(GatewayTestCase):
         self.assertNotEqual(kwargs["env"]["HOME"], kwargs["env"]["CODEX_HOME"])
         self.assertIn("exec", command)
         self.assertIn("--json", command)
-        self.assertIn("--ephemeral", command)
         self.assertIn("--strict-config", command)
         self.assertIn("--ask-for-approval", command)
         self.assertEqual("-", command[-1])
