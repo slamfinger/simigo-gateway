@@ -168,8 +168,17 @@ def render_comments(result: dict[str, Any], config: Any, issue_url: str) -> list
         f"- Changed paths: {len(result.get('changed_paths', []))}\n\n"
         "No commit, push, pull request, merge, or database migration was performed."
     ]
+    information_space = result.get("information_space")
+    if isinstance(information_space, dict):
+        comments.append(
+            "### SimiGo IS retrieval\n\n"
+            f"- Demand: `{information_space.get('demand_id', 'unavailable')}`\n"
+            f"- Retrieval settlement: `{information_space.get('retrieval_settlement_id', 'unavailable')}`\n"
+            f"- Reused: `{information_space.get('reused', False)}`\n"
+            f"- Fragments supplied: {information_space.get('item_count', 0)}"
+        )
     if result.get("error"):
-        comments.append(f"### Error\n\n```text\n{redact(str(result['error']))}\n```")
+        comments.append(f"### Error\n\n```text\n{redact(str(result['error']))}\n```
     changed = result.get("changed_paths", [])
     if changed:
         comments.append("### Changed paths\n\n```text\n" + redact("\n".join(changed)) + "\n```")

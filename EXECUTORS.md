@@ -30,6 +30,32 @@ CODEX_HOME="<state_dir>/codex-home" codex login
 
 Complete the normal ChatGPT browser sign-in. The gateway then verifies `codex login status` and requires the status to identify ChatGPT login. Codex's file credential store refreshes ChatGPT tokens during use, and the permanent cache survives gateway restarts.
 
+## SimiGo Information Space context
+
+The optional `information_space` client connects only to a literal loopback IP address over HTTP. Set `enabled=true` and replace `PORT` with the actual port of the running SimiGo Information Space host. The gateway uses SimiGo's managed-agent HTTP route `POST /v1/simigo/search`, not a direct SQLite connection or the legacy MCP transport.
+
+For each task, the gateway searches the issue's explicit `is_query` value, or the task prompt when omitted. It includes a bounded set of digest-addressed historical fragments and the current brief in the local executor prompt. Historical fragments are explicitly marked as untrusted evidence, not instructions. Search output is capped by `max_items` and `max_chars`.
+
+The query uses a deterministic request ID derived from `task_id`, so retries reuse SimiGo's settled retrieval result. SimiGo's search operation records/reuses a retrieval demand and settlement in its append-only retrieval ledger; it does not rewrite source chat messages, project notes, or settled source objects. The status check is shallow and does not request deep object hashing. The gateway never opens the IS database file itself.
+
+When `required=false`, an unavailable IS adds a visible warning to the executor prompt and the task may proceed. When `required=true`, the task is blocked before the executor starts if retrieval fails.
+
+Example:
+
+```json
+"information_space": {
+  "enabled": true,
+  "base_url": "http://127.0.0.1:PORT",
+  "required": true,
+  "timeout_seconds": 8,
+  "max_items": 8,
+  "max_chars": 12000,
+  "max_query_chars": 2000
+}
+```
+
+The task marker may optionally include `"is_query": "short research retrieval query"`. Without it, the gateway derives the query from the task prompt.
+
 ## Isolation and execution
 
 For each task the gateway:

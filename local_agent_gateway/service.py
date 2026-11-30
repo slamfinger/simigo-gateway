@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .github import GitHub, Issue, redact, render_comments, split_text
+from .information_space import InformationSpaceClient
 from .model import ConfigError, GatewayConfig, TaskError, parse_task
 from .runner import Runner
 from .store import Store, TaskConflict
@@ -14,11 +16,15 @@ from .store import Store, TaskConflict
 
 class Service:
     def __init__(self, config: GatewayConfig, *, github: GitHub | None = None,
-                 runner: Runner | None = None, store: Store | None = None) -> None:
+                 runner: Runner | None = None, store: Store | None = None,
+                 information_space: InformationSpaceClient | None = None) -> None:
         self.config = config
         self.github = github or GitHub(config.github_repo)
         self.runner = runner or Runner(config)
         self.store = store or Store(config.state_dir)
+        self.information_space = information_space
+        if self.information_space is None and config.information_space.enabled:
+            self.information_space = InformationSpaceClient(config.information_space)
 
     def close(self) -> None:
         self.store.close()
@@ -26,6 +32,12 @@ class Service:
     def doctor(self) -> None:
         self.github.doctor()
         self.runner.executor.preflight()
+        if self.information_space is not None:
+            status = self.information_space.doctor()
+            print(
+                "SimiGo IS available "
+                f"(schema={status.get('schema_version')}, objects={status.get('object_count')})"
+            )
         if not Path("/usr/bin/sandbox-exec").is_file():
             raise RuntimeError("macOS sandbox-exec is unavailable")
         for name, project in self.config.projects.items():
@@ -108,7 +120,43 @@ class Service:
             return "duplicate"
         self.store.set_running(task.task_id)
         try:
-            result = self.runner.run(task)
+            retrieval = None
+            if self.information_space is not None:
+                try:
+                    retrieval = self.information_space.search(task)
+                    task = replace(task, research_context=retrieval.prompt_context)
+                except Exception as is_error:
+                    if self.config.information_space.required:
+                        evidence_dir = self.config.evidence_root / f"blocked-{task.task_id}-{body_hash[:8]}"
+                        evidence_dir.mkdir(parents=True, exist_ok=True)
+                        result = {
+                            "task_id": task.task_id, "project": task.project, "mode": task.mode,
+                            "status": "blocked",
+                            "error": "Required SimiGo IS retrieval failed; executor was not started "
+                                     f"({type(is_error).__name__}).",
+                            "worktree_path": str(self.config.worktree_root / task.task_id),
+                            "evidence_dir": str(evidence_dir), "changed_paths": [], "checks": [],
+                        }
+                    else:
+                        task = replace(
+                            task,
+                            research_context=(
+                                "## SimiGo IS retrieval unavailable\n"
+                                f"The local historical search failed ({type(is_error).__name__}). "
+                                "Do not infer that no prior research exists; continue with this limitation explicit."
+                            ),
+                        )
+                        result = self.runner.run(task)
+            else:
+                result = self.runner.run(task)
+            if retrieval is not None:
+                result["information_space"] = {
+                    "query": retrieval.query,
+                    "demand_id": retrieval.demand_id,
+                    "retrieval_settlement_id": retrieval.retrieval_settlement_id,
+                    "reused": retrieval.reused,
+                    "item_count": retrieval.item_count,
+                }
         except Exception as error:
             evidence_dir = self.config.evidence_root / f"failed-{task.task_id}-{body_hash[:8]}"
             evidence_dir.mkdir(parents=True, exist_ok=True)

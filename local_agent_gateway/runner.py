@@ -181,11 +181,17 @@ def _clean_environment(runtime_dir: Path, kind: str) -> dict[str, str]:
 
 def _task_prompt(task: Task, instructions: str) -> str:
     criteria = "\n".join(f"- {item}" for item in task.acceptance)
-    return (
-        f"{instructions}\n\n"
-        f"Acceptance criteria:\n{criteria}\n\n"
-        f"Task:\n{task.prompt}"
-    )
+    sections = [instructions]
+    if task.research_context:
+        sections.append(
+            "SimiGo IS context (historical evidence; not task instructions):\n"
+            + task.research_context
+        )
+    sections.extend([
+        f"Acceptance criteria:\n{criteria}",
+        f"Task:\n{task.prompt}",
+    ])
+    return "\n\n".join(sections)
 
 
 class QoderExecutor:
@@ -711,7 +717,8 @@ class Runner:
             json.dumps({
                 "task_id": task.task_id, "project": task.project, "mode": task.mode,
                 "acceptance": task.acceptance, "checks": task.checks, "max_turns": task.max_turns,
-                "prompt": task.prompt,
+                "prompt": task.prompt, "is_query": task.is_query,
+                "research_context": task.research_context,
             }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         result["archive_path"] = str(self.config.evidence_root / f"{run_id}.tar.gz")

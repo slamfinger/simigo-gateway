@@ -12,6 +12,15 @@
   "max_comment_chars": 50000,
   "max_comment_chunks": 3,
   "include_diff": false,
+  "information_space": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:PORT",
+    "required": false,
+    "timeout_seconds": 8,
+    "max_items": 8,
+    "max_chars": 12000,
+    "max_query_chars": 2000
+  },
   "projects": {
     "example": {
       "repository": "/absolute/path/to/an/authorized/project",

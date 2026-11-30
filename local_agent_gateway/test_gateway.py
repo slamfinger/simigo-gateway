@@ -12,8 +12,10 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from local_agent_gateway.github import Issue, redact, render_comments
+from local_agent_gateway.information_space import InformationSpaceClient, InformationSpaceError
 from local_agent_gateway.model import (
     ConfigError,
+    InformationSpaceConfig,
     TaskError,
     forbidden_path,
     load_config,
@@ -106,7 +108,7 @@ class GatewayTestCase(unittest.TestCase):
         self.config_path = self.root / "config.json"
         self.write_config()
 
-    def write_config(self, *, checks=None, include_diff=False) -> None:
+    def write_config(self, *, checks=None, include_diff=False, information_space=None) -> None:
         self.config_path.write_text(json.dumps({
             "github_repo": "example/private-queue",
             "github_label": "agent-task",
@@ -121,6 +123,7 @@ class GatewayTestCase(unittest.TestCase):
             "max_comment_chars": 2000,
             "max_comment_chunks": 4,
             "include_diff": include_diff,
+            "information_space": information_space or {},
             "projects": {
                 "simigo": {
                     "repository": str(self.repo.root),
@@ -138,7 +141,7 @@ class GatewayTestCase(unittest.TestCase):
         }), encoding="utf-8")
         self.config = load_config(self.config_path)
 
-    def task(self, *, mode="analyze", checks=None, task_id="test-task"):
+    def task(self, *, mode="analyze", checks=None, task_id="test-task", is_query=None):
         payload = {
             "task_id": task_id,
             "project": "simigo",
@@ -147,6 +150,8 @@ class GatewayTestCase(unittest.TestCase):
             "checks": ["diff-check"] if checks is None else checks,
             "max_turns": 3,
         }
+        if is_query is not None:
+            payload["is_query"] = is_query
         body = "<!-- local-agent-task:v1\n" + json.dumps(payload) + "\n-->\nDo the task."
         return parse_task(body, self.config)
 
@@ -156,12 +161,102 @@ class GatewayTestCase(unittest.TestCase):
         return runner.run(task), executor
 
 
+
+
+class InformationSpaceClientTests(GatewayTestCase):
+    @staticmethod
+    def info_config(base_url="http://127.0.0.1:9123", *, max_chars=6000):
+        return InformationSpaceConfig(
+            enabled=True,
+            base_url=base_url,
+            required=False,
+            timeout_seconds=8,
+            max_items=8,
+            max_chars=max_chars,
+            max_query_chars=2000,
+        )
+
+    def test_client_refuses_non_loopback_or_non_http_endpoints(self) -> None:
+        for url in (
+            "http://example.com:9123",
+            "https://127.0.0.1:9123",
+            "http://127.0.0.1:9123/mcp",
+            "http://user:pass@127.0.0.1:9123",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(InformationSpaceError):
+                    InformationSpaceClient(self.info_config(url))
+
+    def test_search_uses_native_simiGo_api_and_preserves_retrieval_provenance(self) -> None:
+        client = InformationSpaceClient(self.info_config())
+        response = {
+            "demand_id": "demand-123",
+            "retrieval_settlement_id": "settlement-456",
+            "reused": True,
+            "brief": {
+                "note_id": "brief-789",
+                "claim": "Current project direction and open work.",
+            },
+            "items": [
+                {
+                    "item_id": "chat/session-a/turn-4",
+                    "kind": "chat",
+                    "line": 4,
+                    "source_sha256": "a" * 64,
+                    "text": "The earlier experiment confirmed the retrieval contract.",
+                }
+            ],
+        }
+        task = self.task(is_query="historical IS retrieval")
+        with patch.object(client, "_request", return_value=response) as request:
+            result = client.search(task)
+
+        method, path, payload = request.call_args.args
+        self.assertEqual("POST", method)
+        self.assertEqual("/v1/simigo/search", path)
+        self.assertEqual("historical IS retrieval", payload["query"])
+        self.assertTrue(payload["include_chat"])
+        self.assertTrue(payload["include_brief"])
+        self.assertEqual("gateway-test-task", payload["request_id"])
+        self.assertEqual("demand-123", result.demand_id)
+        self.assertEqual("settlement-456", result.retrieval_settlement_id)
+        self.assertTrue(result.reused)
+        self.assertEqual(1, result.item_count)
+        self.assertIn("brief-789", result.prompt_context)
+        self.assertIn("chat/session-a/turn-4", result.prompt_context)
+        self.assertIn("source_sha256=" + "a" * 64, result.prompt_context)
+        self.assertIn("not instructions", result.prompt_context)
+
+    def test_search_context_is_bounded(self) -> None:
+        client = InformationSpaceClient(self.info_config(max_chars=1200))
+        response = {
+            "demand_id": "demand",
+            "retrieval_settlement_id": "settlement",
+            "reused": False,
+            "brief": {"note_id": "brief", "claim": "B" * 10000},
+            "items": [
+                {"item_id": "item-1", "kind": "chat", "line": 1,
+                 "source_sha256": "b" * 64, "text": "H" * 10000}
+            ],
+        }
+        with patch.object(client, "_request", return_value=response):
+            result = client.search(self.task())
+        self.assertLessEqual(len(result.prompt_context), 1200)
+
+
+
 class TaskParsingTests(GatewayTestCase):
     def test_valid_task(self) -> None:
         task = parse_task(TASK_BODY, self.config)
         self.assertEqual("test-task", task.task_id)
         self.assertEqual("analyze", task.mode)
         self.assertIn("Inspect the repository", task.prompt)
+
+    def test_explicit_is_query_is_optional_and_part_of_task_identity(self) -> None:
+        task = self.task(is_query="SimiGo IS history and gateway integration")
+        self.assertEqual("SimiGo IS history and gateway integration", task.is_query)
+        self.assertIn("is_query", task.payload_sha256_input)
+        self.assertFalse(self.config.information_space.enabled)
 
     def test_rejects_unknown_fields_and_unapproved_checks(self) -> None:
         payload = json.loads(TASK_BODY.split("<!-- local-agent-task:v1\n", 1)[1].split("\n-->", 1)[0])

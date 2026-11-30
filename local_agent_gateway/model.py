@@ -27,7 +27,8 @@ MANDATORY_FORBIDDEN = (
     ".git", ".git/**", ".github/workflows/**", ".env", ".env.*", "**/.env", "**/.env.*",
     "**/*.pem", "**/*.key", "**/.ssh/**",
 )
-TASK_KEYS = frozenset({"task_id", "project", "mode", "acceptance", "checks", "max_turns"})
+TASK_REQUIRED_KEYS = frozenset({"task_id", "project", "mode", "acceptance", "checks", "max_turns"})
+TASK_OPTIONAL_KEYS = frozenset({"is_query"})
 
 
 def expanded_path(value: str) -> Path:
@@ -69,6 +70,17 @@ class ExecutorConfig:
 
 
 @dataclass(frozen=True)
+class InformationSpaceConfig:
+    enabled: bool
+    base_url: str | None
+    required: bool
+    timeout_seconds: int
+    max_items: int
+    max_chars: int
+    max_query_chars: int
+
+
+@dataclass(frozen=True)
 class GatewayConfig:
     github_repo: str
     github_label: str
@@ -85,6 +97,7 @@ class GatewayConfig:
     include_diff: bool
     projects: dict[str, ProjectConfig]
     executor: ExecutorConfig
+    information_space: InformationSpaceConfig
 
 
 @dataclass(frozen=True)
@@ -97,6 +110,8 @@ class Task:
     max_turns: int
     prompt: str
     body: str
+    is_query: str | None = None
+    research_context: str = ""
 
     @property
     def payload_sha256_input(self) -> str:
@@ -109,6 +124,7 @@ class Task:
                 "checks": self.checks,
                 "max_turns": self.max_turns,
                 "prompt": self.prompt,
+                "is_query": self.is_query,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -155,7 +171,7 @@ def load_config(path: Path) -> GatewayConfig:
         "github_repo", "github_label", "trusted_authors", "state_dir", "worktree_root",
         "evidence_root", "poll_seconds", "task_timeout_seconds", "check_timeout_seconds",
         "default_max_turns", "max_comment_chars", "max_comment_chunks", "include_diff",
-        "projects", "executor",
+        "projects", "executor", "information_space",
     }
     unknown = set(root) - allowed
     if unknown:
@@ -223,6 +239,47 @@ def load_config(path: Path) -> GatewayConfig:
     if executor.kind not in {"qoder", "codex"}:
         raise ConfigError("executor.kind must be qoder or codex")
 
+    information_space_raw = _object(root.get("information_space", {}), "information_space")
+    information_space_keys = {
+        "enabled", "base_url", "required", "timeout_seconds",
+        "max_items", "max_chars", "max_query_chars",
+    }
+    unknown_information_space = set(information_space_raw) - information_space_keys
+    if unknown_information_space:
+        raise ConfigError(
+            f"unknown information_space keys: {', '.join(sorted(unknown_information_space))}"
+        )
+    is_enabled = information_space_raw.get("enabled", False)
+    is_required = information_space_raw.get("required", False)
+    if not isinstance(is_enabled, bool) or not isinstance(is_required, bool):
+        raise ConfigError("information_space.enabled and required must be booleans")
+    is_base_url = information_space_raw.get("base_url")
+    if is_base_url is not None:
+        is_base_url = _string(is_base_url, "information_space.base_url")
+    if is_enabled and is_base_url is None:
+        raise ConfigError("information_space.base_url is required when enabled")
+    information_space = InformationSpaceConfig(
+        enabled=is_enabled,
+        base_url=is_base_url,
+        required=is_required,
+        timeout_seconds=_integer(
+            information_space_raw.get("timeout_seconds", 8),
+            "information_space.timeout_seconds", 1, 60,
+        ),
+        max_items=_integer(
+            information_space_raw.get("max_items", 8),
+            "information_space.max_items", 1, 25,
+        ),
+        max_chars=_integer(
+            information_space_raw.get("max_chars", 12000),
+            "information_space.max_chars", 1000, 30000,
+        ),
+        max_query_chars=_integer(
+            information_space_raw.get("max_query_chars", 2000),
+            "information_space.max_query_chars", 64, 4000,
+        ),
+    )
+
     include_diff = root.get("include_diff", False)
     if not isinstance(include_diff, bool):
         raise ConfigError("include_diff must be a boolean")
@@ -260,6 +317,7 @@ def load_config(path: Path) -> GatewayConfig:
         include_diff=include_diff,
         projects=projects,
         executor=executor,
+        information_space=information_space,
     )
 
 
@@ -282,8 +340,8 @@ def _parse_task(body: str, config: GatewayConfig) -> Task:
     except json.JSONDecodeError as error:
         raise TaskError(f"task block is not valid JSON: {error.msg}") from error
     payload = _object(payload, "task")
-    unknown = set(payload) - TASK_KEYS
-    missing = TASK_KEYS - set(payload)
+    unknown = set(payload) - TASK_REQUIRED_KEYS - TASK_OPTIONAL_KEYS
+    missing = TASK_REQUIRED_KEYS - set(payload)
     if unknown or missing:
         raise TaskError(f"task keys invalid; missing={sorted(missing)}, unknown={sorted(unknown)}")
 
@@ -325,7 +383,22 @@ def _parse_task(body: str, config: GatewayConfig) -> Task:
     prompt = (body[:match.start()] + body[match.end():]).strip()
     if not prompt or len(prompt) > 50_000:
         raise TaskError("task instructions must be 1-50000 characters")
-    return Task(task_id, project, mode, acceptance, checks, max_turns, prompt, body)
+    is_query = payload.get("is_query")
+    if is_query is not None:
+        is_query = _string(is_query, "is_query")
+        if len(is_query) > 4_000:
+            raise TaskError("is_query must be at most 4000 characters")
+    return Task(
+        task_id=task_id,
+        project=project,
+        mode=mode,
+        acceptance=acceptance,
+        checks=checks,
+        max_turns=max_turns,
+        prompt=prompt,
+        body=body,
+        is_query=is_query,
+    )
 
 
 def normalize_repo_path(value: str) -> str:
