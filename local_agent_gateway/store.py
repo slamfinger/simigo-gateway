@@ -88,6 +88,10 @@ class Store:
                 (task_id, issue_number),
             ).fetchone()
             if existing is not None:
+                if existing["task_id"] != task_id or existing["issue_number"] != issue_number:
+                    raise TaskConflict(
+                        f"issue {issue_number} and task {task_id} do not identify the same existing claim"
+                    )
                 if existing["payload_sha256"] != payload_sha256:
                     raise TaskConflict(
                         f"issue {issue_number} or task {task_id} was already claimed with different content"
