@@ -20,7 +20,7 @@ from local_agent_gateway.model import (
     normalize_repo_path,
     parse_task,
 )
-from local_agent_gateway.runner import CodexExecutor, CommandResult, Runner, write_sandbox_profile
+from local_agent_gateway.runner import CodexExecutor, QoderExecutor, CommandResult, Runner, write_sandbox_profile
 from local_agent_gateway.service import Service
 from local_agent_gateway.store import Store, TaskConflict
 
@@ -265,6 +265,30 @@ class RunnerTests(GatewayTestCase):
         self.assertEqual("blocked", result["status"])
         self.assertTrue(any("outside the worktree" in item for item in result["policy_violations"]))
 
+    def test_qoder_executor_uses_pat_and_does_not_mount_user_config(self) -> None:
+        config = self.config
+        executor = QoderExecutor(config)
+        worktree = self.root / "qoder-worktree"
+        worktree.mkdir()
+        runtime = self.root / "qoder-runtime"
+        runtime.mkdir()
+        profile = self.root / "qoder-evidence" / "executor.sb"
+        profile.parent.mkdir()
+        completed = subprocess.CompletedProcess(["qoder", "--version"], 0, "qoder 1\\n", "")
+        with patch.dict(os.environ, {"QODER_PERSONAL_ACCESS_TOKEN": "qoder-test-pat"}, clear=False):
+            with patch("local_agent_gateway.runner.platform.system", return_value="Darwin"):
+                with patch("local_agent_gateway.runner.subprocess.run", return_value=completed) as run:
+                    result = executor.run(self.task(), worktree, runtime, profile)
+        self.assertEqual(0, result.exit_code)
+        profile_text = profile.read_text(encoding="utf-8")
+        self.assertNotIn(str(config.executor.config_dir), profile_text)
+        self.assertIn(str(runtime / "qoder-config"), profile_text)
+        self.assertEqual(
+            "qoder-test-pat",
+            run.call_args.kwargs["env"]["QODER_PERSONAL_ACCESS_TOKEN"],
+        )
+        self.assertIn(str(runtime / "qoder-config"), run.call_args.args[0])
+
     def test_codex_executor_uses_ephemeral_workspace_sandbox_and_filters_api_key(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         codex_binary = self.root / "codex"
@@ -363,6 +387,22 @@ class RunnerTests(GatewayTestCase):
         denied = next(check for check in result["checks"] if check["name"] == "sandbox-denied")
         self.assertNotEqual(0, denied["exit_code"])
 
+    def test_real_sandbox_denies_reads_of_tracked_env_files(self) -> None:
+        secret = self.repo.root / ".env"
+        secret.write_text("GATEWAY_SENTINEL=must-not-be-readable\\n", encoding="utf-8")
+        self.repo.run("add", ".env")
+        self.repo.run("commit", "-q", "-m", "add secret read fixture")
+        self.write_config(checks={
+            "read-secret": [
+                "python3", "-c",
+                "from pathlib import Path; Path('.env').read_text(encoding='utf-8')",
+            ],
+        })
+        runner = Runner(self.config, executor=FakeExecutor())
+        result = runner.run(self.task(mode="implement", checks=["read-secret"]))
+        check = next(item for item in result["checks"] if item["name"] == "read-secret")
+        self.assertNotEqual(0, check["exit_code"])
+
     def test_sandbox_profile_denies_git_metadata_writes_and_check_network(self) -> None:
         profile = self.root / "check.sb"
         write_sandbox_profile(profile, self.repo.root, self.root, (), allow_network=False)
@@ -454,6 +494,11 @@ class EvidenceTests(GatewayTestCase):
         self.assertNotIn(token, redacted)
         self.assertNotIn("supersecret", redacted)
         self.assertIn("[REDACTED]", redacted)
+        expanded = redact("password=hunter2\\ntoken=generic-secret\\npostgres://user:db-secret@localhost/db")
+        self.assertNotIn("hunter2", expanded)
+        self.assertNotIn("generic-secret", expanded)
+        self.assertNotIn("db-secret", expanded)
+        self.assertIn("postgres://user:[REDACTED]@localhost/db", expanded)
 
     def test_report_uses_local_archive_and_never_claims_publication(self) -> None:
         evidence = self.root / "evidence"
