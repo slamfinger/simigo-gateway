@@ -275,12 +275,6 @@ class QoderExecutor:
 
 
 class CodexExecutor:
-    """Run Codex with the user ChatGPT login, isolated from model-run commands."""
-
-    def __init__(self, config: GatewayConfig) -> None:
-        self.config = config
-
-class CodexExecutor:
     """Run Codex with one persistent, gateway-owned ChatGPT login cache."""
 
     def __init__(self, config: GatewayConfig) -> None:
