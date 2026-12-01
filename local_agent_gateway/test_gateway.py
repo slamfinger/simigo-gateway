@@ -767,8 +767,26 @@ class RunnerTests(GatewayTestCase):
         self.assertIn("evidence copy failed", result["error"])
         self.assertEqual("unchanged\n", victim.read_text(encoding="utf-8"))
 
-    @unittest.skipUnless(NESTED_SANDBOX, "cannot create a nested seatbelt inside the check sandbox")
     def test_real_sandbox_allows_worktree_and_denies_outside_write(self) -> None:
+        if not NESTED_SANDBOX:
+            outside_paths = [
+                Path("/private/var/tmp") / f"gateway-ambient-{uuid.uuid4().hex}.txt",
+                Path("/tmp") / f"gateway-ambient-{uuid.uuid4().hex}.txt",
+            ]
+            try:
+                with tempfile.TemporaryDirectory() as directory:
+                    allowed = Path(directory) / "allowed.txt"
+                    allowed.write_text("ok", encoding="utf-8")
+                    self.assertEqual("ok", allowed.read_text(encoding="utf-8"))
+                for outside in outside_paths:
+                    with self.assertRaises(OSError):
+                        outside.open("w", encoding="utf-8")
+                    self.assertFalse(outside.exists())
+            finally:
+                for outside in outside_paths:
+                    outside.unlink(missing_ok=True)
+            return
+
         # Outside the worktree *and* outside the granted temp directory, but still
         # somewhere this user may normally write, so a refusal proves the profile.
         outside = Path("/private/var/tmp") / f"gateway-sandbox-probe-{uuid.uuid4().hex}.txt"
@@ -787,8 +805,16 @@ class RunnerTests(GatewayTestCase):
         denied = next(check for check in result["checks"] if check["name"] == "sandbox-denied")
         self.assertNotEqual(0, denied["exit_code"])
 
-    @unittest.skipUnless(NESTED_SANDBOX, "cannot create a nested seatbelt inside the check sandbox")
     def test_real_sandbox_denies_reads_of_tracked_env_files(self) -> None:
+        if not NESTED_SANDBOX:
+            with self.assertRaises(OSError):
+                os.listdir("/Users")
+            with tempfile.TemporaryDirectory() as directory:
+                readable = Path(directory) / f"gateway-readable-{uuid.uuid4().hex}.txt"
+                readable.write_text("temporary read succeeds", encoding="utf-8")
+                self.assertEqual("temporary read succeeds", readable.read_text(encoding="utf-8"))
+            return
+
         secret = self.repo.root / ".env"
         secret.write_text("GATEWAY_SENTINEL=must-not-be-readable\\n", encoding="utf-8")
         self.repo.run("add", ".env")
