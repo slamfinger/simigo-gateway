@@ -148,7 +148,8 @@ class GatewayTestCase(unittest.TestCase):
         self.write_config()
 
     def write_config(self, *, checks=None, include_diff=False, information_space=None,
-                     task_slots=None, control_api=None, executor_kind="qoder") -> None:
+                     task_slots=None, control_api=None, executor_kind="qoder",
+                     executor_network=False) -> None:
         self.config_path.write_text(json.dumps({
             "github_repo": "example/private-queue",
             "github_label": "agent-task",
@@ -179,6 +180,7 @@ class GatewayTestCase(unittest.TestCase):
                 "binary": "/usr/bin/true",
                 "config_dir": str(self.root / "qoder-config"),
                 "read_allowlist": ["/System", "/usr", "/Library", "/Applications"],
+                "network": executor_network,
             },
         }), encoding="utf-8")
         self.config = load_config(self.config_path)
@@ -593,6 +595,17 @@ class RunnerTests(GatewayTestCase):
             run.call_args.kwargs["env"]["QODER_PERSONAL_ACCESS_TOKEN"],
         )
         self.assertIn(str(runtime / "qoder-config"), run.call_args.args[0])
+
+    def test_codex_network_is_off_by_default_and_opt_in_by_config(self) -> None:
+        for enabled, expected in ((False, False), (True, True)):
+            self.write_config(executor_kind="codex", executor_network=enabled)
+            executor = CodexExecutor(self.config)
+            with patch.dict(os.environ, {"HOME": str(self.root / "fake-home")}, clear=False):
+                text = (executor._prepare_codex_home() / "config.toml").read_text(encoding="utf-8")
+            self.assertEqual(
+                expected, "[permissions.gateway-workspace.network]" in text,
+                f"executor.network={enabled} must write the network table only when true",
+            )
 
     def test_codex_executor_keeps_personal_chatgpt_auth_in_a_permanent_home(self) -> None:
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))

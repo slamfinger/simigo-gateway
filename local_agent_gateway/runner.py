@@ -416,6 +416,10 @@ class CodexExecutor:
             "\n"
             "[permissions.gateway-workspace.filesystem]\n"
             + filesystem_rules
+            + (
+                "\n[permissions.gateway-workspace.network]\nenabled = true\n"
+                if self.config.executor.network else ""
+            )
         )
         if config_file.exists() or config_file.is_symlink():
             metadata = config_file.lstat()
