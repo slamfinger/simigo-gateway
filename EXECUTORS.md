@@ -93,7 +93,7 @@ The `config_dir` field remains accepted for configuration compatibility. Codex u
 - Keep the gateway state directory private and backed up only through an encrypted, access-controlled mechanism. Losing the file requires signing into the gateway Codex home again.
 - The auth file is explicitly denied in Codex's model-tool permission profile; do not remove that deny rule.
 - The gateway never puts the personal Codex refresh/access token in the task prompt or shell environment. Codex manages the persistent ChatGPT session.
-- The gateway never opens or writes the SimiGo IS database file directly; all task-board reads and writes go through `sgo`.
+- The gateway never writes the SimiGo IS database file. It reads `slot_board` through a SQLite `mode=ro` connection with `PRAGMA query_only`; every task-board write (`claim`, `dispatch`, `state`, `release`) goes through `sgo`.
 - Do not put `QODER_PERSONAL_ACCESS_TOKEN` in repository config, Issue bodies, task prompts, or logs.
 - Predefined checks run with a separate clean environment and no network access. Their sandbox writes only to the task worktree, the task runtime directory, and this user's private temp directory (`confstr` `_CS_DARWIN_USER_TEMP_DIR`); the rest of `$HOME`, `/private/var/tmp`, credentials, and the IS database stay unreadable and unwritable.
 

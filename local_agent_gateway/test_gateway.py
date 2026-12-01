@@ -1349,6 +1349,19 @@ class TaskSlotClientTests(GatewayTestCase):
             with self.assertRaisesRegex(TaskSlotError, "BLOCKED"):
                 client.publish(ticket="test-task", note=TASK_BODY, base="HEAD")
 
+    def test_board_connection_cannot_mutate_the_is_database(self) -> None:
+        database = self.root / "simigo.sqlite3"
+        self.make_slot_db(database)
+        client = TaskSlotClient(self.slot_config(database))
+        before = len(client.list_active())
+        connection = client._connect_readonly()
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("DELETE FROM slot_board")
+        finally:
+            connection.close()
+        self.assertEqual(before, len(client.list_active()))
+
     def test_lease_expiry_is_detected_but_does_not_mutate_slot(self) -> None:
         self.assertTrue(lease_expired("2000-01-01T00:00:00+00:00"))
         self.assertFalse(lease_expired("2999-01-01T00:00:00+00:00"))
