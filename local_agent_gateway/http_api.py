@@ -7,8 +7,10 @@ import json
 import os
 import re
 import sys
-import threading
+import fcntl
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -29,6 +31,20 @@ class APIError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+@contextmanager
+def _exclusive_publish_lock(state_dir: Path):
+    """Serialize REST check-and-claim across gateway processes sharing state_dir."""
+    lock_path = state_dir / "publish.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 def _json_object(value: Any, label: str = "request body") -> dict[str, Any]:
@@ -81,7 +97,6 @@ class GatewayRESTAPI:
         self.config = config
         self.task_slots = task_slots or TaskSlotClient(config.task_slots)
         self.store_factory = store_factory or (lambda: Store(config.state_dir))
-        self._publish_lock = threading.Lock()
 
     def _slot_public(self, slot: TaskSlot, *, include_note: bool) -> dict[str, Any]:
         result = {
@@ -258,9 +273,9 @@ class GatewayRESTAPI:
                 _integer(value["lease_minutes"], "lease_minutes", 1, 10080)
                 if "lease_minutes" in value else None
             )
-            # One API process serializes publish. On retry after a lost response or
-            # restart, the authoritative board is checked before another sgo claim.
-            with self._publish_lock:
+            # The lock spans the board check and sgo claim across all API processes
+            # sharing this local state directory.
+            with _exclusive_publish_lock(self.config.state_dir):
                 existing = [
                     row for row in self.task_slots.list_active()
                     if row.ticket == ticket
