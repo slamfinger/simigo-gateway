@@ -96,6 +96,7 @@ The `config_dir` field remains accepted for configuration compatibility. Codex u
 - The gateway never writes the SimiGo IS database file. It reads `slot_board` through a SQLite `mode=ro` connection with `PRAGMA query_only`; every task-board write (`claim`, `dispatch`, `state`, `release`) goes through `sgo`.
 - Do not put `QODER_PERSONAL_ACCESS_TOKEN` in repository config, Issue bodies, task prompts, or logs.
 - Predefined checks run with a separate clean environment and no network access. Their sandbox writes only to the task worktree, the task runtime directory, and this user's private temp directory (`confstr` `_CS_DARWIN_USER_TEMP_DIR`); the rest of `$HOME`, `/private/var/tmp`, credentials, and the IS database stay unreadable and unwritable.
+- The agent itself has no network access by default: the `gateway-workspace` permission profile extends Codex's `:workspace` profile, which denies outbound connections (`curl` fails in about 2 ms with exit 7). Set `executor.network: true` to add `[permissions.gateway-workspace.network] enabled = true`. Understand the trade first: task notes are written by an external Commander, so an agent with network and read access to the worktree can send worktree contents anywhere. Checks stay offline either way — `_run_check` passes `allow_network=False` to the seatbelt profile.
 
 
 

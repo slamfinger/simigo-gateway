@@ -67,6 +67,7 @@ class ExecutorConfig:
     binary: Path
     config_dir: Path
     read_allowlist: tuple[Path, ...]
+    network: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,12 @@ def _integer(value: Any, label: str, low: int, high: int) -> int:
     return value
 
 
+def _boolean(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{label} must be a boolean")
+    return value
+
+
 def _string_list(value: Any, label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
     if not isinstance(value, list) or (not allow_empty and not value):
         raise ConfigError(f"{label} must be a {'possibly empty' if allow_empty else 'non-empty'} list")
@@ -247,7 +254,7 @@ def load_config(path: Path) -> GatewayConfig:
         )
 
     executor_raw = _object(root.get("executor"), "executor")
-    executor_keys = {"kind", "binary", "config_dir", "read_allowlist"}
+    executor_keys = {"kind", "binary", "config_dir", "read_allowlist", "network"}
     unknown_executor = set(executor_raw) - executor_keys
     if unknown_executor:
         raise ConfigError(f"unknown executor keys: {sorted(unknown_executor)}")
@@ -262,6 +269,7 @@ def load_config(path: Path) -> GatewayConfig:
                 "executor.read_allowlist",
             )
         ),
+        network=_boolean(executor_raw.get("network", False), "executor.network"),
     )
     if executor.kind not in {"qoder", "codex"}:
         raise ConfigError("executor.kind must be qoder or codex")

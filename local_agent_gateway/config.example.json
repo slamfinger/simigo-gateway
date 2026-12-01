@@ -56,7 +56,8 @@
       "/dev",
       "/opt/homebrew",
       "/Applications"
-    ]
+    ],
+    "network": false
   },
   "task_slots": {
     "enabled": false,
