@@ -22,3 +22,6 @@ evidence/
 runtime/
 *.log
 *.tar.gz
+
+.build/
+.swiftpm/
