@@ -28,3 +28,7 @@ jobs:
           git --version
       - name: Run gateway regression suite
         run: python -m unittest -v local_agent_gateway.test_gateway
+      - name: Build and test the second-opinion reviewer
+        run: |
+          swift build
+          swift test

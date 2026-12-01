@@ -184,6 +184,54 @@ curl --fail-with-body \\\
 
 The local API deliberately has no CORS allowlist, because it is a server-to-server JSON API rather than browser JavaScript. It accepts only bounded JSON request bodies, rejects duplicate Authorization headers, performs constant-time Bearer-token comparison, and sends `Cache-Control: no-store`. Do not put the API token in a URL/query parameter.
 
+## Second opinion: the `simigo-review` Swift module
+
+A reviewer that is not the model that wrote the patch. It is a Swift package of its own
+(`Sources/SimiGoReview`, `Package.swift` at the repository root): it imports nothing from
+`local_agent_gateway`, never opens the IS database, and talks only to a running SimiGo on a
+loopback port. Standard library plus Foundation and Network; no dependencies.
+
+```sh
+swift build -c release
+.build/release/simigo-review                          # work tree vs origin/main
+.build/release/simigo-review --patch p.diff --with-files
+.build/release/simigo-review --base HEAD~1 --format json --out review.json
+```
+
+- The origin must be `http` on a literal loopback address (`http://127.0.0.1:8000`, `[::1]`);
+  hostnames, paths, credentials and queries are rejected, so a review cannot be pointed at a
+  remote endpoint by accident.
+- The model id defaults to whatever SimiGo `/health` reports, so the module does not need to
+  know whether SimiGo answers from the local model or forwards to a cloud one. Ask for a
+  specific one with `--model`; check `report.model` for the one that actually answered.
+- `--with-files` sends the current content of every touched file. A bare hunk hides the code
+  below it, and a reviewer that cannot see that code reports the behaviour it cannot see as
+  missing.
+- A finding is kept only when its `quote` is really present in the patch text, so a
+  fabricated line cannot become a blocker.
+- Every surviving finding is then handed to a second pass that tries to refute it: "can this
+  failure actually happen in this code?" Refuted findings are dropped with the reason kept
+  in `dropped_unverified`; `survived_refutation` marks the ones that passed. `--no-refute`
+  skips the pass at half the token cost.
+- Exit code: `0` pass, `1` findings, `2` could not review.
+- Tests: `swift test`, 23 cases, run in CI next to the gateway suite.
+
+Measured 2026-12-01 against patches whose truth was already known:
+
+| patch | truth | verdict | what that means |
+|---|---|---|---|
+| `59faeb7` (PR #8) | good — one 201 and five replays, one row, checked against two live servers | pass | a single-pass reviewer failed this diff twice, both times by inventing a mechanism `flock` does not have (`O_CREAT` without `O_EXCL`, then `O_TRUNC`) |
+| `GATEWAY-PUBLISH-RACE-001` | broken — it parses the lease clock as a slot id | revise | real findings survive refutation; it still does not name the defect that matters |
+
+So: treat it as triage, not as a gate. It is cheap, it reads code the author would rather
+not re-read, and it is wrong often enough that a human verdict is still required.
+
+The refutation pass is a filter, not a proof. Reviewing its own 970-line diff took 2m02s
+(two chunks, four model calls) and produced four findings: three were refuted correctly —
+each refutation named the real code and the real contract — and one survived while being
+wrong about a line the passing test suite already disproves. A survivor therefore means
+"the second pass could not break this", never "this is true".
+
 ## SimiGo IS task-slot worker
 
 When `task_slots.enabled=true`, the Gateway uses the SimiGo task-slot board as its only task source. GitHub Issue polling is not run in this mode.
